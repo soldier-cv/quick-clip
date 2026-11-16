@@ -27,7 +27,7 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 
 退出或卸载之后，Windows 原来的剪贴板设置会还原。
 
-## 安装
+## 安装与部署
 
 需要 [.NET 8 桌面运行时 (x64)](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe)。已经装过就跳过。
 
@@ -154,7 +154,7 @@ dotnet publish src/QuickClip/QuickClip.csproj -c Release -r win-x64 --self-conta
 | 文档 | 内容 |
 | :-- | :-- |
 | [docs/SPECIFICATION.md](docs/SPECIFICATION.md) | 产品定位、功能全景矩阵、核心架构与系统兼容性基线 |
-| [AGENT.md](AGENT.md) | 开发准则、C# 编码规范与常用命令速查 |
+| [AGENTS.md](AGENTS.md) | Agent 规范、开发准则与命令速查 |
 | [CHANGELOG.md](CHANGELOG.md) | 逐版本更新记录与修复明细 |
 | [docs/preview.html](docs/preview.html) | 界面结构与配色预览页 |
 

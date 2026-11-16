@@ -43,6 +43,15 @@ previews/
 debug.log
 settings.json
 
+# Credentials & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+*.token
+
 # OS junk
 Thumbs.db
 Desktop.ini

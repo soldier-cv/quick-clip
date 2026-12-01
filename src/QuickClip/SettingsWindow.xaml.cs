@@ -940,9 +940,18 @@ public partial class SettingsWindow : Window
         RefreshUpdatePanel();
     }
 
-    private void OnBrowserDownloadClicked(object sender, RoutedEventArgs e)
+    private async void OnBrowserDownloadClicked(object sender, RoutedEventArgs e)
     {
-        UpdateService.OpenUrlInBrowser(_services.Update.DownloadFailed?.DownloadUrl);
+        // 失败时缓存下来的直链可能已经失效（旧 Release 附件被清理），先校验再打开。
+        BrowserDownloadButton.IsEnabled = false;
+        try
+        {
+            await _services.Update.OpenDownloadFallbackInBrowserAsync();
+        }
+        finally
+        {
+            BrowserDownloadButton.IsEnabled = true;
+        }
     }
 
     private void OnCloseClicked(object sender, RoutedEventArgs e) => Close();

@@ -1,7 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <!-- 与被测工程共用同一套 TFM 参数，-p:QuickClipTfm=... 时两边一起切换 -->
+    <QuickClipTfm Condition="'$(QuickClipTfm)' == ''">net8.0-windows10.0.19041.0</QuickClipTfm>
+    <TargetFramework>$(QuickClipTfm)</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>

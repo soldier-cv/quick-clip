@@ -45,6 +45,14 @@ public enum UpdatePhase
     UpToDate
 }
 
+/// <summary>下载地址预检结果：附件被清理时（404/410）要改道，其他异常照旧尝试下载。</summary>
+internal enum DownloadUrlState
+{
+    Unknown,
+    Available,
+    Missing
+}
+
 /// <summary>更新流程快照，供设置页/托盘即时刷新。</summary>
 public sealed class UpdateActivity
 {
@@ -86,6 +94,7 @@ public sealed class UpdateService : IDisposable
 
     private static readonly TimeSpan ApiTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan PageFallbackTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan DownloadProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DownloadStallTimeout = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan ProgressUiInterval = TimeSpan.FromMilliseconds(200);
 
@@ -103,6 +112,13 @@ public sealed class UpdateService : IDisposable
     /// <summary>当前进程内程序集版本（真正在跑的代码版本）。</summary>
     public static string CurrentVersion =>
         typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+
+    /// <summary>
+    /// 当前进程真正运行的 .NET 主版本（net8 安装跑在 8，net10 安装跑在 10）。
+    /// 同一版本会同时发布 net8/net10 两个安装包，更新时必须按它选包：
+    /// net8 客户端绝不安装 net10 包，反之亦然。
+    /// </summary>
+    public static int CurrentRuntimeMajor => Environment.Version.Major;
 
     /// <summary>
     /// 磁盘上已安装的版本：取「运行中程序集版本」与「exe 文件版本」中较大者。
@@ -190,9 +206,91 @@ public sealed class UpdateService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 已下载的安装包能否直接复用：包内版本能读就必须与期望一致；
+    /// 读不到版本资源时只能靠发布体积确认（否则宁可重下）。
+    /// </summary>
+    internal static bool IsReusablePackage(string path, string expectedVersion, long expectedSize)
+    {
+        try
+        {
+            if (!IsUsablePackageFile(path))
+            {
+                return false;
+            }
+
+            long size = new FileInfo(path).Length;
+            string? actual = NormalizeVersion(FileVersionInfo.GetVersionInfo(path).FileVersion);
+            if (actual == null)
+            {
+                return expectedSize > 0 && size == expectedSize;
+            }
+
+            string? expected = NormalizeVersion(expectedVersion);
+            if (expected == null || !string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return expectedSize <= 0 || size == expectedSize;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 安装包版本是否可接受：能读到版本号就必须与期望一致；
+    /// 读不到版本资源（1.2.1 之前的老包/被剥离版本信息）时不阻断，避免更新链彻底失效。
+    /// </summary>
+    internal static bool PackageVersionAccepts(string path, string expectedVersion)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            string? actual = NormalizeVersion(FileVersionInfo.GetVersionInfo(path).FileVersion);
+            if (actual == null)
+            {
+                return true;
+            }
+
+            string? expected = NormalizeVersion(expectedVersion);
+            return expected != null && string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>安装包文件是否可用：存在且不是空壳（中断的下载/占位文件不能当安装包）。</summary>
+    internal static bool IsUsablePackageFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            return File.Exists(path) && new FileInfo(path).Length >= 1024;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>是否存在「版本高于磁盘上已安装版本」的待安装包，可安全提示/安装。</summary>
     public bool HasActionablePending =>
-        Pending is { } pending && File.Exists(pending.LocalPath) && IsNewer(pending.Version, InstalledVersion);
+        Pending is { } pending &&
+        IsUsablePackageFile(pending.LocalPath) &&
+        IsNewer(pending.Version, InstalledVersion);
 
     /// <summary>安装目录旁有 QuickClip.installed 才视为安装版（绿色版不得改写自启动）。</summary>
     public static bool IsInstalledCopy()
@@ -315,6 +413,7 @@ public sealed class UpdateService : IDisposable
 
     /// <summary>
     /// 执行定时检查任务：成功则 12 小时后再次检查；失败重试，7 次失败后暂停重试等待下一次 12 小时常规任务。
+    /// 无论成功、失败还是抛异常，都必须排下一次检查——一次未处置的异常不能让它从此不再检查更新。
     /// </summary>
     private async Task ExecuteScheduledCheckAsync()
     {
@@ -325,49 +424,81 @@ public sealed class UpdateService : IDisposable
             return;
         }
 
-        DebugLog.Log($"开始执行自动更新检查 (连续失败重试计数: {_consecutiveFailures}/{MaxRetryAttempts})");
-        var result = await CheckAndDownloadAsync(interactive: false);
-
-        if (result.Status is UpdateCheckStatus.UpToDate or UpdateCheckStatus.Ready)
+        TimeSpan next = NormalInterval;
+        try
         {
-            _consecutiveFailures = 0;
-            settings.SetLastUpdateCheckUtc(DateTime.UtcNow);
-            _scheduleTimer?.Change(NormalInterval, Timeout.InfiniteTimeSpan);
-            DebugLog.Log($"自动更新检查通过（状态: {result.Status}），安排下一次检查在 {NormalInterval.TotalHours} 小时后");
+            DebugLog.Log($"开始执行自动更新检查 (连续失败重试计数: {_consecutiveFailures}/{MaxRetryAttempts})");
+            var result = await CheckAndDownloadAsync(interactive: false);
 
-            if (result.Status == UpdateCheckStatus.Ready && result.Pending != null)
+            if (result.Status is UpdateCheckStatus.UpToDate or UpdateCheckStatus.Ready)
             {
-                NotifyReadyOnce(result.Pending);
-            }
-            return;
-        }
+                _consecutiveFailures = 0;
+                next = NormalInterval;
+                settings.SetLastUpdateCheckUtc(DateTime.UtcNow);
+                DebugLog.Log($"自动更新检查通过（状态: {result.Status}），安排下一次检查在 {NormalInterval.TotalHours} 小时后");
 
-        // 失败分支（接口失败或下载失败）
-        _consecutiveFailures++;
-        if (_consecutiveFailures <= MaxRetryAttempts)
-        {
-            DebugLog.Log($"自动检查更新失败 ({_consecutiveFailures}/{MaxRetryAttempts})：{result.Message}，将在 {RetryInterval.TotalMinutes} 分钟后重试");
-            _scheduleTimer?.Change(RetryInterval, Timeout.InfiniteTimeSpan);
+                if (result.Status == UpdateCheckStatus.Ready && result.Pending != null)
+                {
+                    NotifyReadyOnce(result.Pending);
+                }
+                return;
+            }
+
+            // 失败分支（接口失败或下载失败）
+            _consecutiveFailures++;
+            if (_consecutiveFailures <= MaxRetryAttempts)
+            {
+                next = RetryInterval;
+                DebugLog.Log($"自动检查更新失败 ({_consecutiveFailures}/{MaxRetryAttempts})：{result.Message}，将在 {RetryInterval.TotalMinutes} 分钟后重试");
+            }
+            else
+            {
+                _consecutiveFailures = 0;
+                next = NormalInterval;
+                DebugLog.Log($"自动检查更新已连续失败 {MaxRetryAttempts} 次，暂停重试，等待下个 12 小时常规调度周期");
+                settings.SetLastUpdateCheckUtc(DateTime.UtcNow);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            DebugLog.Log($"自动检查更新已连续失败 {MaxRetryAttempts} 次，暂停重试，等待下个 12 小时常规调度周期");
-            _consecutiveFailures = 0;
-            settings.SetLastUpdateCheckUtc(DateTime.UtcNow);
-            _scheduleTimer?.Change(NormalInterval, Timeout.InfiniteTimeSpan);
+            DebugLog.LogException("自动更新检查异常，按失败处理并继续调度", ex);
+            _consecutiveFailures++;
+            next = _consecutiveFailures <= MaxRetryAttempts ? RetryInterval : NormalInterval;
+            if (_consecutiveFailures > MaxRetryAttempts)
+            {
+                _consecutiveFailures = 0;
+            }
+        }
+        finally
+        {
+            _scheduleTimer?.Change(next, Timeout.InfiniteTimeSpan);
         }
     }
 
     /// <summary>
     /// 检查是否有更新版本。
     /// 策略：Gitee API 优先（国内毫秒级直连）；失败时自动降级到 GitHub API 与 GitHub Releases 页面回退。
+    /// Gitee 说「已是最新」时也会再问一次 GitHub：镜像同步可能滞后或失败，
+    /// 只信 Gitee 会把国内用户按在旧版本上（多一次 6 秒上限的小请求，12 小时才一次）。
     /// </summary>
     public async Task<UpdateCheckResult> CheckForUpdateAsync()
     {
         // 1. 优先尝试 Gitee API（国内无障碍、速度极快）
         var gitee = await TryCheckViaGiteeApiAsync();
-        if (gitee.Status != UpdateCheckStatus.Failed)
+        if (gitee.Status == UpdateCheckStatus.UpdateAvailable)
         {
+            return gitee;
+        }
+
+        if (gitee.Status == UpdateCheckStatus.UpToDate)
+        {
+            var mirror = await TryCheckViaApiAsync();
+            if (mirror.Status == UpdateCheckStatus.UpdateAvailable)
+            {
+                DebugLog.Log($"Gitee 显示已是最新，但 GitHub 有 {mirror.Release?.TagName}，按 GitHub 结果更新");
+                return mirror;
+            }
+
             return gitee;
         }
 
@@ -503,7 +634,7 @@ public sealed class UpdateService : IDisposable
             {
                 Version = version,
                 TagName = tag,
-                DownloadUrl = BuildDirectDownloadUrl(tag),
+                DownloadUrl = BuildDirectDownloadUrl(tag, CurrentRuntimeMajor),
                 AssetSize = 0
             };
             return FinishCheck(release, "页面");
@@ -523,7 +654,8 @@ public sealed class UpdateService : IDisposable
     private UpdateCheckResult FinishCheck(ReleaseInfo release, string source)
     {
         DebugLog.Log(
-            $"检查更新完成({source}): 最新 {release.TagName}，当前 v{CurrentVersion}，磁盘 v{InstalledVersion}，渠道 {CurrentChannel}");
+            $"检查更新完成({source}): 最新 {release.TagName}，当前 v{CurrentVersion}，磁盘 v{InstalledVersion}，" +
+            $"渠道 {CurrentChannel}，运行时 .NET {CurrentRuntimeMajor}");
 
         // 以磁盘上的版本为准：旧进程（更新包已落盘但尚未重启）不能再把已安装版本当成新版本。
         if (!IsNewer(release.Version, InstalledVersion))
@@ -533,11 +665,25 @@ public sealed class UpdateService : IDisposable
 
         if (string.IsNullOrEmpty(release.DownloadUrl))
         {
+            // 同一版本会同时发 net8/net10 两个包：只缺当前运行时那个时必须说清楚，绝不跨运行时安装。
             return UpdateCheckResult.Fail(
-                $"发现新版本 {release.TagName}，但该版本没有对应「{ChannelLabel}」安装包。可手动访问 {ReleasesPageUrl}");
+                BuildMissingRuntimeAssetMessage(release.TagName, CurrentRuntimeMajor, release.AssetNames));
         }
 
         return UpdateCheckResult.UpdateAvailable(release);
+    }
+
+    /// <summary>「该版本没有当前运行时的安装包」提示文案（纯函数，便于测试）。</summary>
+    internal static string BuildMissingRuntimeAssetMessage(
+        string tagName, int runtimeMajor, IReadOnlyList<string>? assetNames)
+    {
+        if (assetNames is { Count: > 0 })
+        {
+            return $"发现新版本 {tagName}，但没有为 .NET {runtimeMajor} 准备的「{ChannelLabel}」安装包" +
+                   $"（该版本发布了: {string.Join("、", assetNames)}）。程序不会跨运行时安装，请等待对应版本发布。";
+        }
+
+        return $"发现新版本 {tagName}，但该版本没有发布「{ChannelLabel}」安装包。可手动访问 {ReleasesPageUrl}";
     }
 
     /// <summary>检查并按当前渠道下载。查到新版本会立刻推状态，再后台拉安装包。</summary>
@@ -564,9 +710,23 @@ public sealed class UpdateService : IDisposable
                 SetPending(null);
             }
 
-            if (_paths != null && HasActionablePending)
+            // 磁盘上已有「比当前版本新」的安装包：仍然要联网确认一次。
+            // 否则昨天下的旧包会把用户顶在旧版本上（例如远端已经发了更高版本，
+            // 或旧包内容被替换），12 小时一次的自动检查也永远发现不了新版本。
+            PendingUpdate? existing = HasActionablePending ? Pending : null;
+
+            PublishActivity(new UpdateActivity
             {
-                PendingUpdate existing = Pending!;
+                Phase = UpdatePhase.Checking,
+                Message = "正在检查更新…"
+            });
+
+            var check = await CheckForUpdateAsync();
+
+            // 检查失败（离线/接口不可用）时不推翻已经下载好的包，按就绪继续等用户安装。
+            if (check.Status == UpdateCheckStatus.Failed && existing != null)
+            {
+                DebugLog.Log($"检查更新失败，沿用已下载的 {existing.TagName}: {check.Message}");
                 SetDownloadFailed(null);
                 PublishActivity(new UpdateActivity
                 {
@@ -577,15 +737,16 @@ public sealed class UpdateService : IDisposable
                 return UpdateCheckResult.Ready(existing);
             }
 
-            PublishActivity(new UpdateActivity
-            {
-                Phase = UpdatePhase.Checking,
-                Message = "正在检查更新…"
-            });
-
-            var check = await CheckForUpdateAsync();
             if (check.Status != UpdateCheckStatus.UpdateAvailable || check.Release == null)
             {
+                // 远端没有更高的版本：本地残留包必须作废，不能一直停在「待安装」。
+                if (existing != null)
+                {
+                    DebugLog.Log($"丢弃旧版本更新包 {existing.TagName}（远端结果: {check.Status}）");
+                    TryDeleteFile(existing.LocalPath);
+                    SetPending(null);
+                }
+
                 if (check.Status == UpdateCheckStatus.UpToDate)
                 {
                     PublishActivity(new UpdateActivity
@@ -614,6 +775,35 @@ public sealed class UpdateService : IDisposable
                 return check;
             }
 
+            // 远端版本与已下载包一致：校验通过就直接复用；远端更高：旧包作废，重新下载。
+            if (existing != null)
+            {
+                if (CanReuseDownloadedPackage(existing.Version, check.Release.Version))
+                {
+                    if (PackageVersionAccepts(existing.LocalPath, existing.Version))
+                    {
+                        DebugLog.Log($"复用已下载更新: {existing.TagName}");
+                        SetDownloadFailed(null);
+                        PublishActivity(new UpdateActivity
+                        {
+                            Phase = UpdatePhase.Ready,
+                            Message = $"新版本 {existing.TagName} 已下载",
+                            TagName = existing.TagName
+                        });
+                        return UpdateCheckResult.Ready(existing);
+                    }
+
+                    DebugLog.Log($"已下载包与版本号不符，重新下载: {existing.LocalPath}");
+                }
+                else
+                {
+                    DebugLog.Log($"远端已是 {check.Release.TagName}，丢弃旧包 {existing.TagName} 后重新下载");
+                }
+
+                TryDeleteFile(existing.LocalPath);
+                SetPending(null);
+            }
+
             if (_paths == null)
             {
                 return UpdateCheckResult.Fail("内部错误：更新目录未初始化");
@@ -629,15 +819,15 @@ public sealed class UpdateService : IDisposable
             DebugLog.Log($"发现新版本 {check.Release.TagName}，开始下载 {check.Release.DownloadUrl}");
             NotifyFoundOnce(check.Release.TagName);
 
-            string? local = await DownloadReleaseAsync(check.Release, _paths);
+            var (local, downloaded) = await DownloadWithFallbackAsync(check.Release, _paths);
             if (string.IsNullOrEmpty(local))
             {
                 var failedInfo = new DownloadFailedInfo
                 {
-                    Version = check.Release.Version,
-                    TagName = check.Release.TagName,
-                    DownloadUrl = check.Release.DownloadUrl ?? BuildDirectDownloadUrl(check.Release.TagName),
-                    ErrorMessage = $"发现新版本 {check.Release.TagName}，但自动下载失败（网络异常或超时）",
+                    Version = downloaded.Version,
+                    TagName = downloaded.TagName,
+                    DownloadUrl = downloaded.DownloadUrl ?? BuildDirectDownloadUrl(downloaded.TagName, CurrentRuntimeMajor),
+                    ErrorMessage = $"发现新版本 {downloaded.TagName}，但自动下载失败（网络异常或超时）",
                     FailedTimeUtc = DateTime.UtcNow
                 };
                 SetDownloadFailed(failedInfo);
@@ -645,27 +835,27 @@ public sealed class UpdateService : IDisposable
                 {
                     Phase = UpdatePhase.Failed,
                     Message = failedInfo.ErrorMessage,
-                    TagName = check.Release.TagName
+                    TagName = downloaded.TagName
                 });
 
                 var fail = UpdateCheckResult.Fail(failedInfo.ErrorMessage);
-                NotifyFailOnce(check.Release.TagName, fail.Message ?? "下载失败");
+                NotifyFailOnce(downloaded.TagName, fail.Message ?? "下载失败");
                 return fail;
             }
 
             SetDownloadFailed(null);
             SetPending(new PendingUpdate
             {
-                Version = check.Release.Version,
-                TagName = check.Release.TagName,
+                Version = downloaded.Version,
+                TagName = downloaded.TagName,
                 LocalPath = local,
                 Channel = CurrentChannel
             });
             PublishActivity(new UpdateActivity
             {
                 Phase = UpdatePhase.Ready,
-                Message = $"新版本 {check.Release.TagName} 已下载",
-                TagName = check.Release.TagName
+                Message = $"新版本 {downloaded.TagName} 已下载",
+                TagName = downloaded.TagName
             });
 
             return UpdateCheckResult.Ready(Pending!);
@@ -777,7 +967,7 @@ public sealed class UpdateService : IDisposable
     {
         shouldExit = false;
         var pending = Pending;
-        if (pending == null || !File.Exists(pending.LocalPath))
+        if (pending == null || !IsUsablePackageFile(pending.LocalPath))
         {
             message = "还没有已下载的更新";
             return false;
@@ -791,6 +981,17 @@ public sealed class UpdateService : IDisposable
             TryDeleteFile(pending.LocalPath);
             SetPending(null);
             message = $"当前已是 v{InstalledVersion}，无需安装 {pending.TagName}";
+            return false;
+        }
+
+        // 文件名可以残留、也可以被重命名：安装前确认包内版本；读不到版本信息（老包）时不阻断。
+        if (!PackageVersionAccepts(pending.LocalPath, pending.Version))
+        {
+            DebugLog.Log(
+                $"安装包版本与待安装版本不符，已丢弃: {pending.LocalPath}（期望 {pending.Version}）");
+            TryDeleteFile(pending.LocalPath);
+            SetPending(null);
+            message = $"下载的安装包版本不符（期望 {pending.TagName}），已丢弃，请重新检查更新";
             return false;
         }
 
@@ -903,6 +1104,31 @@ public sealed class UpdateService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 「在浏览器中下载」入口：缓存里的直链可能已经随旧 Release 附件被清理而失效，
+    /// 所以先用 HEAD 确认；失效就重新查一次 latest，最差退回 Releases 页面。
+    /// </summary>
+    public async Task OpenDownloadFallbackInBrowserAsync()
+    {
+        string? cached = DownloadFailed?.DownloadUrl;
+        if (!string.IsNullOrEmpty(cached) &&
+            await ProbeDownloadUrlAsync(cached) == DownloadUrlState.Available)
+        {
+            OpenUrlInBrowser(cached);
+            return;
+        }
+
+        var check = await CheckForUpdateAsync();
+        if (check.Status == UpdateCheckStatus.UpdateAvailable
+            && check.Release?.DownloadUrl != null)
+        {
+            OpenUrlInBrowser(check.Release.DownloadUrl);
+            return;
+        }
+
+        OpenUrlInBrowser(null);
+    }
+
     private void TryRestorePending()
     {
         if (_paths == null || !Directory.Exists(_paths.UpdatesDir))
@@ -960,8 +1186,16 @@ public sealed class UpdateService : IDisposable
             }
 
             string versionPart = name.Substring(prefix.Length, name.Length - prefix.Length - 4);
-            if (!IsNewer(versionPart, installedVersion) || new FileInfo(file).Length < 1024)
+            if (!IsNewer(versionPart, installedVersion) || !IsUsablePackageFile(file))
             {
+                continue;
+            }
+
+            // 文件名里的版本号可以残留、可以伪造：必须和安装包内部记录的版本一致，
+            // 否则旧包会被当成新版本一直顶在「待安装」上（v0.1.25 式劫持）。
+            if (!MatchesFileVersion(file, versionPart))
+            {
+                DebugLog.Log($"跳过版本不符的残留安装包: {name}（期望 {versionPart}）");
                 continue;
             }
 
@@ -1033,6 +1267,130 @@ public sealed class UpdateService : IDisposable
         PendingChanged?.Invoke(pending);
     }
 
+    /// <summary>
+    /// 下载安装包，地址或版本失效时按顺序兜底：
+    /// 1) 同一 tag 改用 GitHub 直链（Gitee 旧附件被清理、附件签名过期）；
+    /// 2) 重新查询 latest（不复用任何缓存），新版本出现就改下新版本。
+    /// 返回实际下载成功的发布信息，调用方按它记录待安装版本，避免把旧版本号写进 Pending。
+    /// </summary>
+    private async Task<(string? LocalPath, ReleaseInfo Release)> DownloadWithFallbackAsync(
+        ReleaseInfo release, AppPaths paths)
+    {
+        // 下载前先确认链接还有效：Gitee 会清理旧 Release 的附件，
+        // 拿着 404 的旧地址死磕只会让「正在下载」一直失败。
+        DownloadUrlState state = await ProbeDownloadUrlAsync(release.DownloadUrl);
+        if (state != DownloadUrlState.Missing)
+        {
+            string? local = await DownloadReleaseAsync(release, paths);
+            if (local != null)
+            {
+                return (local, release);
+            }
+        }
+        else
+        {
+            DebugLog.Log($"下载地址已失效（404/410），跳过旧链接: {release.DownloadUrl}");
+        }
+
+        string? fallbackUrl = ResolveFallbackDownloadUrl(release, CurrentRuntimeMajor);
+        if (!string.IsNullOrEmpty(fallbackUrl))
+        {
+            DebugLog.Log($"改用 GitHub 直链重试 {release.TagName}: {fallbackUrl}");
+            var fallback = new ReleaseInfo
+            {
+                Version = release.Version,
+                TagName = release.TagName,
+                DownloadUrl = fallbackUrl,
+                AssetSize = release.AssetSize,
+                Notes = release.Notes,
+                AssetNames = release.AssetNames
+            };
+            string? local = await DownloadReleaseAsync(fallback, paths);
+            if (local != null)
+            {
+                return (local, fallback);
+            }
+        }
+
+        // 旧版本的地址真的没了：重新查询 latest，避免把用户一直按在过期版本上。
+        DebugLog.Log("下载失败，重新查询最新版本后重试");
+        var fresh = await CheckForUpdateAsync();
+        if (fresh.Status == UpdateCheckStatus.UpdateAvailable
+            && fresh.Release != null
+            && IsNewer(fresh.Release.Version, release.Version))
+        {
+            DebugLog.Log($"最新版本已是 {fresh.Release.TagName}，改为下载该版本");
+            string? local = await DownloadReleaseAsync(fresh.Release, paths);
+            if (local != null)
+            {
+                return (local, fresh.Release);
+            }
+        }
+
+        return (null, release);
+    }
+
+    /// <summary>HEAD 预检下载地址：只把 404/410 当成「附件已删」，其他异常照旧尝试下载。</summary>
+    private async Task<DownloadUrlState> ProbeDownloadUrlAsync(string? url)
+    {
+        if (string.IsNullOrEmpty(url) || !IsTrustedDownloadUrl(url))
+        {
+            return DownloadUrlState.Missing;
+        }
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, url);
+            ApplyGitHubHeaders(request, api: false);
+            using var cts = new CancellationTokenSource(DownloadProbeTimeout);
+            using var response = await _http.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            int code = (int)response.StatusCode;
+            if (code is 404 or 410)
+            {
+                DebugLog.Log($"下载地址预检: HTTP {code} {url}");
+                return DownloadUrlState.Missing;
+            }
+
+            if (response.IsSuccessStatusCode)
+            {
+                return DownloadUrlState.Available;
+            }
+
+            DebugLog.Log($"下载地址预检未通过（继续尝试下载）: HTTP {code} {url}");
+            return DownloadUrlState.Unknown;
+        }
+        catch (Exception ex)
+        {
+            DebugLog.LogException("下载地址预检异常（继续尝试下载）", ex);
+            return DownloadUrlState.Unknown;
+        }
+    }
+
+    /// <summary>是否为 GitHub 域名的下载地址（GitHub 就是最后一路，没有可换的镜像）。</summary>
+    private static bool IsGitHubDownloadUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) &&
+        (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+         || uri.Host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase)
+         || uri.Host.Equals("objects.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
+         || uri.Host.Equals("release-assets.githubusercontent.com", StringComparison.OrdinalIgnoreCase)
+         || uri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 下载地址失效时的兜底地址：Gitee 附件被清理/签名过期后，改走 GitHub 同一 tag、同一运行时的直链。
+    /// 本身就是 GitHub 地址时返回 null（没有第二个来源）。
+    /// </summary>
+    internal static string? ResolveFallbackDownloadUrl(ReleaseInfo release, int runtimeMajor)
+    {
+        if (string.IsNullOrEmpty(release.TagName) || IsGitHubDownloadUrl(release.DownloadUrl))
+        {
+            return null;
+        }
+
+        string direct = BuildDirectDownloadUrl(release.TagName, runtimeMajor);
+        return IsTrustedDownloadUrl(direct) ? direct : null;
+    }
+
     private async Task<string?> DownloadReleaseAsync(ReleaseInfo release, AppPaths paths)
     {
         if (string.IsNullOrEmpty(release.DownloadUrl) || !IsTrustedDownloadUrl(release.DownloadUrl))
@@ -1047,10 +1405,8 @@ public sealed class UpdateService : IDisposable
         if (File.Exists(dest))
         {
             long existing = new FileInfo(dest).Length;
-            bool sizeMatches = release.AssetSize <= 0 || existing == release.AssetSize;
-            // 体积一致还不够：安装包内容必须确实是目标版本，避免复用同名旧包。
-            bool versionMatches = MatchesFileVersion(dest, release.Version);
-            if (sizeMatches && versionMatches)
+            // 体积和包内版本都要对得上才算命中，避免把同名旧包/半截包当成新版本复用。
+            if (IsReusablePackage(dest, release.Version, release.AssetSize))
             {
                 DebugLog.Log($"复用已下载更新: {destName} ({existing} 字节)");
                 return dest;
@@ -1089,11 +1445,11 @@ public sealed class UpdateService : IDisposable
             DebugLog.Log($"下载响应已到达: HTTP {(int)response.StatusCode} ContentLength={length} asset={release.AssetSize}");
             PublishDownloadProgress(release.TagName, 0, expected);
 
+            long total = 0;
             await using (var input = await response.Content.ReadAsStreamAsync())
             await using (var output = File.Create(part))
             {
                 var buffer = new byte[81920];
-                long total = 0;
                 int lastLoggedPct = -1;
                 var lastLogUtc = DateTime.UtcNow;
                 while (true)
@@ -1138,6 +1494,15 @@ public sealed class UpdateService : IDisposable
                             : $"下载进度 {FormatBytes(total)}");
                     }
                 }
+            }
+
+            // 传输被中断时可能读不到预期的总字节数：半截安装包不能落盘成「已下载」。
+            if (expected > 0 && total != expected)
+            {
+                DebugLog.Log(
+                    $"下载不完整：期望 {FormatBytes(expected)}，实际 {FormatBytes(total)}，已丢弃");
+                TryDeleteFile(part);
+                return null;
             }
 
             if (File.Exists(dest))
@@ -1191,31 +1556,59 @@ public sealed class UpdateService : IDisposable
     {
         string tag = dto.TagName!.Trim();
         string version = tag.TrimStart('v');
-        var asset = PickAsset(dto.Assets, CurrentChannel);
+        var asset = PickAsset(dto.Assets, CurrentRuntimeMajor);
         return new ReleaseInfo
         {
             Version = version,
             TagName = tag,
             DownloadUrl = asset?.BrowserDownloadUrl,
             AssetSize = asset?.Size ?? 0,
-            Notes = dto.Body
+            Notes = dto.Body,
+            AssetNames = dto.Assets?
+                .Where(a => !string.IsNullOrEmpty(a.Name))
+                .Select(a => a.Name!)
+                .ToArray() ?? Array.Empty<string>()
         };
     }
 
-    private static GitHubAssetDto? PickAsset(List<GitHubAssetDto>? assets, ReleaseChannel channel)
+    /// <summary>
+    /// 运行时安装包名：QuickClip-net{8|10}-win-x64.exe。
+    /// 刻意不带 Setup 字样——≤1.4.13 的旧客户端按「第一个名字含 Setup 的 exe」选包，
+    /// 而 GitHub/Gitee 返回的 assets 顺序不可依赖（GitHub 按名字排序），
+    /// 只有让别名独占 Setup 这个词，旧客户端才不会误选到另一个运行时的包。
+    /// </summary>
+    internal static string SetupAssetName(int runtimeMajor) =>
+        $"QuickClip-net{runtimeMajor}-win-x64.exe";
+
+    /// <summary>
+    /// ≤1.4.13 的老客户端只认这个名字（模糊匹配「第一个含 Setup 的 exe」+ 页面兜底硬编码），
+    /// 过渡期每个 Release 额外放一份与 net8 安装包字节完全相同的副本。
+    /// </summary>
+    internal const string LegacyNet8AssetName = "QuickClip-Setup-win-x64.exe";
+
+    /// <summary>
+    /// 按「当前进程运行的 .NET 主版本」精确挑包：运行时 8 只认 QuickClip-net8-win-x64.exe，
+    /// 运行时 10 只认 QuickClip-net10-win-x64.exe，绝不拿另一个运行时的包顶替。
+    /// net8 在缺少自己那份时允许回退 legacy alias（它与 net8 包字节相同），net10 没有回退。
+    /// </summary>
+    internal static GitHubAssetDto? PickAsset(List<GitHubAssetDto>? assets, int runtimeMajor)
     {
         if (assets == null || assets.Count == 0)
         {
             return null;
         }
 
-        static bool IsExe(GitHubAssetDto a) =>
-            a.Name != null && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        GitHubAssetDto? FindExact(string name) =>
+            assets.FirstOrDefault(a =>
+                a.Name != null && string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase));
 
-        static bool IsSetup(GitHubAssetDto a) =>
-            a.Name != null && a.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase);
+        GitHubAssetDto? exact = FindExact(SetupAssetName(runtimeMajor));
+        if (exact != null || runtimeMajor != 8)
+        {
+            return exact;
+        }
 
-        return assets.Where(IsExe).FirstOrDefault(IsSetup);
+        return FindExact(LegacyNet8AssetName);
     }
 
     internal static bool IsTrustedDownloadUrl(string url)
@@ -1264,8 +1657,8 @@ public sealed class UpdateService : IDisposable
         request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml");
     }
 
-    private static string BuildDirectDownloadUrl(string tag) =>
-        $"https://github.com/{RepoOwner}/{RepoName}/releases/download/{tag}/QuickClip-Setup-win-x64.exe";
+    internal static string BuildDirectDownloadUrl(string tag, int runtimeMajor) =>
+        $"https://github.com/{RepoOwner}/{RepoName}/releases/download/{tag}/{SetupAssetName(runtimeMajor)}";
 
     private static bool TryParseTagFromLatestUrl(string? pathOrUrl, out string tag, out string version)
     {
@@ -1317,6 +1710,13 @@ public sealed class UpdateService : IDisposable
             return string.Empty;
         }
     }
+
+    /// <summary>
+    /// 已下载的包能否直接复用：只有远端版本不高于它时才行。
+    /// 远端已经更高（昨天 v001、今天 v004）时必须丢弃旧包，否则用户会被按在旧版本上。
+    /// </summary>
+    internal static bool CanReuseDownloadedPackage(string pendingVersion, string remoteVersion) =>
+        !IsNewer(remoteVersion, pendingVersion);
 
     /// <summary>比较两个版本号（x.y.z），candidate 大于 current 时为 true。</summary>
     internal static bool IsNewer(string candidate, string current)
@@ -1419,6 +1819,9 @@ public sealed class ReleaseInfo
     public string? DownloadUrl { get; init; }
     public long AssetSize { get; init; }
     public string? Notes { get; init; }
+
+    /// <summary>该 Release 实际发布的附件名，用于「没有当前运行时的包」时给出明确提示。</summary>
+    public IReadOnlyList<string> AssetNames { get; init; } = Array.Empty<string>();
 }
 
 internal sealed class GitHubReleaseDto

@@ -15,15 +15,26 @@ jobs:
   build:
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 同一份源码按运行时各编一遍：net8（存量用户）与 net10 各出一个安装包
+        include:
+          - tfm: net8.0-windows10.0.19041.0
+            runtime: '8'
+          - tfm: net10.0-windows10.0.19041.0
+            runtime: '10'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+      - name: Setup .NET SDKs (8 + 10)
+        uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Resolve version
         id: ver
@@ -40,27 +51,29 @@ jobs:
           Write-Host "version=$ver assembly=$asm"
 
       - name: Restore
-        run: dotnet restore QuickClip.sln
+        run: dotnet restore QuickClip.sln -p:QuickClipTfm=${{ matrix.tfm }}
 
       - name: Build (Debug)
-        run: dotnet build QuickClip.sln -c Debug --no-restore
+        run: dotnet build QuickClip.sln -c Debug --no-restore -p:QuickClipTfm=${{ matrix.tfm }}
 
       - name: Publish framework-dependent (installer payload)
         shell: pwsh
         run: |
           $ver = '${{ steps.ver.outputs.version }}'
           $asm = '${{ steps.ver.outputs.assembly }}'
-          New-Item -ItemType Directory -Force -Path publish/fdd | Out-Null
+          $out = 'publish/net${{ matrix.runtime }}'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
           dotnet publish src/QuickClip/QuickClip.csproj `
             -c Release -r win-x64 --self-contained false `
             -p:PublishSingleFile=false `
+            "-p:QuickClipTfm=${{ matrix.tfm }}" `
             "-p:Version=$ver" `
             "-p:AssemblyVersion=$asm" `
             "-p:FileVersion=$asm" `
-            -o publish/fdd
-          $exe = 'publish/fdd/QuickClip.exe'
-          if (-not (Test-Path $exe)) { throw 'framework-dependent QuickClip.exe missing' }
-          Write-Host "FDD exe: $((Get-Item $exe).Length) bytes"
+            -o $out
+          $exe = Join-Path $out 'QuickClip.exe'
+          if (-not (Test-Path $exe)) { throw "framework-dependent QuickClip.exe missing: $exe" }
+          Write-Host "FDD exe (net${{ matrix.runtime }}): $((Get-Item $exe).Length) bytes"
 
       - name: Install Inno Setup
         shell: pwsh
@@ -70,6 +83,8 @@ jobs:
         shell: pwsh
         run: |
           $env:QUICKCLIP_VERSION = '${{ steps.ver.outputs.version }}'
+          $env:QUICKCLIP_RUNTIME_MAJOR = '${{ matrix.runtime }}'
+          $env:QUICKCLIP_PUBLISH_DIR = (Resolve-Path 'publish/net${{ matrix.runtime }}').Path
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
           if (-not (Test-Path 'setup\languages\ChineseSimplified.isl')) {
@@ -77,17 +92,79 @@ jobs:
           }
           & $iscc setup\QuickClip.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
-          $setup = 'publish/setup/QuickClip-Setup-win-x64.exe'
+          $setup = 'publish/setup/QuickClip-net${{ matrix.runtime }}-win-x64.exe'
           if (-not (Test-Path $setup)) { throw "Installer missing: $setup" }
-          Write-Host "Setup: $((Get-Item $setup).Length) bytes"
+          $info = (Get-Item $setup).VersionInfo
+          if (-not $info.FileVersion.StartsWith('${{ steps.ver.outputs.version }}')) {
+            throw "安装包版本信息不符: $($info.FileVersion)，期望 ${{ steps.ver.outputs.version }}"
+          }
+          Write-Host "Setup (net${{ matrix.runtime }}): $((Get-Item $setup).Length) bytes, FileVersion=$($info.FileVersion)"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: QuickClip-win-x64-v${{ steps.ver.outputs.version }}
+          name: setup-net${{ matrix.runtime }}
           path: |
-            publish/setup/QuickClip-Setup-win-x64.exe
+            publish/setup/QuickClip-net${{ matrix.runtime }}-win-x64.exe
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download installers
+        uses: actions/download-artifact@v6
+        with:
+          pattern: setup-net*
+          merge-multiple: true
+          path: publish/setup
+
+      - name: Create legacy net8 alias
+        shell: pwsh
+        run: |
+          # 过渡版本三资产：legacy alias（= net8 包字节副本）+ net8 + net10。
+          # 只有 alias 的名字含 Setup：≤1.4.13 的老客户端按「第一个名字含 Setup 的 exe」选包，
+          # 而 Release 资产顺序不可依赖（GitHub 按文件名排序），所以靠命名而不是顺序保证它只命中 alias。
+          $net8 = 'publish/setup/QuickClip-net8-win-x64.exe'
+          $alias = 'publish/setup/QuickClip-Setup-win-x64.exe'
+          if (-not (Test-Path $net8)) { throw "net8 安装包缺失: $net8" }
+          Copy-Item -Path $net8 -Destination $alias -Force
+          $h1 = (Get-FileHash $net8 -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash $alias -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) { throw "legacy alias 与 net8 安装包不一致" }
+          Write-Host "legacy alias = net8 包（SHA256 $h1，$((Get-Item $alias).Length) bytes）"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = '1.0.0'
+          if ("${{ github.ref_type }}" -eq 'tag') {
+            $t = "${{ github.ref_name }}".TrimStart('v')
+            if ($t -match '^\d+\.\d+\.\d+') { $ver = $Matches[0] }
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+
+      - name: Verify installers
+        shell: pwsh
+        run: |
+          $missing = @()
+          foreach ($n in @(
+            'QuickClip-Setup-win-x64.exe',
+            'QuickClip-net8-win-x64.exe',
+            'QuickClip-net10-win-x64.exe')) {
+            $p = "publish/setup/$n"
+            if (-not (Test-Path $p)) { $missing += $n } else {
+              Write-Host "$n => $((Get-Item $p).Length) bytes"
+            }
+          }
+          if ($missing.Count -gt 0) { throw "缺少安装包: $($missing -join ', ')" }
 
       - name: Resolve release notes
         id: notes
@@ -130,9 +207,19 @@ jobs:
 
           ## 下载
 
+          同一个版本提供三个安装包（功能完全一致，只是所需的 .NET 桌面运行时不同）：
+
           | 文件 | 说明 |
           | --- | --- |
-          | `QuickClip-Setup-win-x64.exe` | 安装版（体积小，需 [.NET 8 桌面运行时 x64](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe)） |
+          | `QuickClip-Setup-win-x64.exe` | **兼容别名**，与 net8 包是同一个文件；v1.4.13 及更早版本自动更新时下载的就是它 |
+          | `QuickClip-net8-win-x64.exe` | 需要 [.NET 8 桌面运行时 x64](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe)；已装 .NET 8 的用户选它 |
+          | `QuickClip-net10-win-x64.exe` | 需要 [.NET 10 桌面运行时 x64](https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe)；仅建议已装 .NET 10 或新装用户使用 |
+
+          - **老版本用户（≤ v1.4.13）**：自动更新会拿到兼容别名（三个文件里只有它名字含 `Setup`，不受 Release 资产排序影响），升级到 net8 版本，无需手动操作。
+          - **net10 版本**：只适合新装用户或已经装好 .NET 10 桌面运行时的机器；Windows 10 家庭版/专业版不在 .NET 10 官方支持范围内，安装时会提示，建议继续使用 net8 版本。
+
+          装好运行时后，安装包会自己检测对应主版本；缺运行时时会引导打开官方下载页。
+          注意：静默安装（`/SILENT`）在缺少对应运行时时会直接失败退出，自动更新只在运行时已就绪的机器上进行。
 
           国内用户可在 [Gitee 镜像 Releases](https://gitee.com/huaxudong/quick-clip/releases) 页面高速下载。
           详细变更见 [CHANGELOG.md](https://github.com/soldier-cv/quick-clip/blob/master/CHANGELOG.md)。
@@ -145,10 +232,13 @@ jobs:
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
         with:
+          # 三个资产一起发。顺序本身不影响旧客户端（它按名字找含 Setup 的那个，只有 alias 含 Setup），
+          # 这里仍按 alias → net8 → net10 输出，方便人工核对。
           files: |
             publish/setup/QuickClip-Setup-win-x64.exe
+            publish/setup/QuickClip-net8-win-x64.exe
+            publish/setup/QuickClip-net10-win-x64.exe
           body_path: ${{ steps.notes.outputs.body_file }}
           generate_release_notes: false
           fail_on_unmatched_files: true
@@ -162,119 +252,218 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
+
           if (-not $env:GITEE_TOKEN) {
             Write-Host "::warning::未检测到 GITEE_TOKEN Secret，跳过 Gitee Release 上传。如需启用国内镜像发布，请在 GitHub 仓库中配置 GITEE_TOKEN。"
             exit 0
           }
 
           $tag = "${{ github.ref_name }}"
-          $owner = "huaxudong"
-          $repo = "quick-clip"
+          $owner = 'huaxudong'
+          $repo = 'quick-clip'
           $token = $env:GITEE_TOKEN
-          $setupExe = (Resolve-Path "publish/setup/QuickClip-Setup-win-x64.exe").Path
+          $api = "https://gitee.com/api/v5/repos/$owner/$repo"
+          # 过渡版本三资产：legacy alias（= net8 字节副本）+ net8 + net10。
+          # 只有 alias 的名字含 Setup，旧客户端（按名字找含 Setup 的 exe）只会命中它，
+          # 与附件返回顺序无关；这里仍按 alias → net8 → net10 上传，方便人工核对。
+          $expectedSetupNames = @(
+            'QuickClip-Setup-win-x64.exe',
+            'QuickClip-net8-win-x64.exe',
+            'QuickClip-net10-win-x64.exe'
+          )
+          $uploadFailures = New-Object System.Collections.Generic.List[string]
+
+          $missingSetups = @($expectedSetupNames | Where-Object { -not (Test-Path "publish/setup/$_") })
+          if ($missingSetups.Count -gt 0) {
+            throw "缺少安装包: $($missingSetups -join ', ')"
+          }
+
           $giteeBodyPath = "${{ steps.notes.outputs.gitee_body_file }}"
-          $giteeBody = if (Test-Path $giteeBodyPath) {
+          $giteeBody = if ($giteeBodyPath -and (Test-Path $giteeBodyPath)) {
             Get-Content $giteeBodyPath -Raw -Encoding utf8
           } else {
-            "Windows 极速、纯净的本地剪贴板管理工具。国内用户高速下载安装包。"
+            'Windows 极速、纯净的本地剪贴板管理工具。国内用户高速下载安装包。'
+          }
+
+          function Invoke-GiteeCurl {
+            param([string[]]$CurlArgs, [string]$What, [int]$TimeoutSec = 60)
+            $base = @('-s', '-S', '-f', '--connect-timeout', '30', '--max-time', "$TimeoutSec")
+            $out = & curl.exe @($base + $CurlArgs)
+            if ($LASTEXITCODE -ne 0) {
+              throw "$What 失败（curl 退出码 $LASTEXITCODE）: $out"
+            }
+            return $out
+          }
+
+          function Get-GiteeAttachFiles {
+            param([string]$ReleaseId)
+            try {
+              $json = Invoke-GiteeCurl -CurlArgs @("$api/releases/$ReleaseId/attach_files?access_token=$token") -What "查询附件"
+              if (-not $json) { return @() }
+              return @($json | ConvertFrom-Json)
+            } catch {
+              Write-Host "查询 Release $ReleaseId 附件提示: $($_.Exception.Message)"
+              return @()
+            }
+          }
+
+          # Gitee 自动生成的源码归档没有 attach_files id，也不该被当成附件删除。
+          function Test-GiteeSourceArchive {
+            param($Attach)
+            if (-not $Attach.id) { return $true }
+            return ($Attach.name -match "^$([regex]::Escape($repo))-.*\.(zip|tar\.gz|tgz)$")
           }
 
           Write-Host "正在准备同步 Release 到 Gitee ($owner/$repo, Tag: $tag)..."
 
-          # 确保 tag 已经存在于 Gitee 仓库
-          try {
-            git remote add gitee "https://huaxudong:$token@gitee.com/$owner/$repo.git"
-          } catch {}
+          # 1. 确保 tag 已经存在于 Gitee 仓库
+          try { git remote add gitee "https://huaxudong:$token@gitee.com/$owner/$repo.git" } catch {}
           try {
             git push gitee "HEAD:refs/tags/$tag" --force
             Write-Host "Tag $tag 推送至 Gitee 成功"
           } catch {
-            Write-Host "推送到 Gitee Tag 提示: $_"
+            Write-Host "::warning::推送到 Gitee Tag 提示: $_"
           }
 
-          $releasesUrl = "https://gitee.com/api/v5/repos/$owner/$repo/releases"
+          # 2. 查出已有 Release（重跑工作流时不能重复创建，也不能丢掉附件）
+          $releases = @()
+          for ($page = 1; $page -le 5; $page++) {
+            $pageItems = @()
+            try {
+              $listJson = Invoke-GiteeCurl -CurlArgs @("$api/releases?access_token=$token&per_page=100&page=$page") -What "查询 Release 列表（第 $page 页）"
+              if ($listJson) { $pageItems = @($listJson | ConvertFrom-Json) }
+            } catch {
+              Write-Host "::warning::查询第 $page 页 Gitee Release 列表失败: $($_.Exception.Message)"
+              break
+            }
+
+            if ($pageItems.Count -eq 0) { break }
+            $releases += $pageItems
+            if ($pageItems.Count -lt 100) { break }
+          }
+
+          $current = $releases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
           $releaseId = $null
-
-          # 1. 使用 curl 发送表单创建 Gitee Release（规避 Gitee WAF 对 JSON POST 的 400 拦截）
-          try {
-            Write-Host "正在向 Gitee 发送创建 Release 请求 ($tag)..."
-            $createJson = & curl.exe -s -S -X POST $releasesUrl `
-              -F "access_token=$token" `
-              -F "tag_name=$tag" `
-              -F "target_commitish=master" `
-              -F "name=QuickClip $tag" `
-              -F "body=$giteeBody" `
-              -F "prerelease=false"
-            Write-Host "Gitee 创建 Release 响应: $createJson"
-            if ($createJson) {
-              $respObj = $createJson | ConvertFrom-Json -ErrorAction SilentlyContinue
-              if ($respObj -and $respObj.id) {
-                $releaseId = $respObj.id
-                Write-Host "Gitee 创建 Release 成功，ID: $releaseId"
-              }
-            }
-          } catch {
-            Write-Host "Gitee 创建 Release 异常: $_"
-          }
-
-          # 2. 如果创建未返回 id（如已存在），则尝试查询该 tag 已有的 release
-          if (-not $releaseId) {
+          if ($current -and $current.id) {
+            $releaseId = $current.id
+            Write-Host "Gitee 已存在 Release $tag（ID: $releaseId），更新版本说明..."
             try {
-              $queryUrl = "$releasesUrl/tags/$tag`?access_token=$token"
-              Write-Host "正在查询已有 Release: $queryUrl"
-              if ($existing -and $existing.id) {
-                $releaseId = $existing.id
-                Write-Host "找到已有 Gitee Release ID: $releaseId，正在更新版本说明..."
-                try {
-                  $patchJson = & curl.exe -s -S -X PATCH "$releasesUrl/$releaseId" `
-                    -F "access_token=$token" `
-                    -F "tag_name=$tag" `
-                    -F "name=QuickClip $tag" `
-                    -F "body=$giteeBody"
-                  Write-Host "Gitee Release 描述已刷新为最新说明"
-                } catch {
-                  Write-Host "Gitee Release 描述更新提示: $_"
-                }
-              }
+              Invoke-GiteeCurl -CurlArgs @(
+                '-X', 'PATCH', '--form-string', "access_token=$token",
+                '--form-string', "tag_name=$tag",
+                '--form-string', "name=QuickClip $tag",
+                '--form-string', "body=$giteeBody",
+                "$api/releases/$releaseId"
+              ) -What "更新 Release 说明" | Out-Null
             } catch {
-              $errDetail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { $_.Exception.Message }
-              Write-Host "查询已有 Gitee Release 响应: $errDetail"
+              Write-Host "::warning::更新 Gitee Release 说明失败: $($_.Exception.Message)"
             }
-          }
-
-          # 3. 如果成功获取到 Release ID，上传安装包附件
-          if ($releaseId -and (Test-Path $setupExe)) {
-            $fileName = [System.IO.Path]::GetFileName($setupExe)
-            $attachUrl = "https://gitee.com/api/v5/repos/$owner/$repo/releases/$releaseId/attach_files"
-
-            # 检查并清理同名旧附件（防止 400 冲突）
-            try {
-              Write-Host "检查 Release (ID: $releaseId) 是否已存在同名附件 $fileName ..."
-              $existingAttaches = Invoke-RestMethod -Uri "$attachUrl`?access_token=$token" -Method Get -Headers $headers
-              foreach ($att in @($existingAttaches)) {
-                if ($att.name -eq $fileName) {
-                  Write-Host "发现已有同名附件 (ID: $($att.id))，正在清理以便重新上传..."
-                  Invoke-RestMethod -Uri "$attachUrl/$($att.id)`?access_token=$token" -Method Delete -Headers $headers
-                  Write-Host "旧附件删除成功"
-                }
-              }
-            } catch {
-              $errDetail = if ($_.ErrorDetails) { $_.ErrorDetails.Message } else { $_.Exception.Message }
-              Write-Host "检查/清理已有附件提示: $errDetail"
-            }
-
-            Write-Host "正在上传安装包至 Gitee Release (ID: $releaseId): $setupExe ..."
-            $uploadUrl = "$attachUrl`?access_token=$token"
-            $curlArgs = @(
-              "-s", "-S",
-              "-X", "POST",
-              $uploadUrl,
-              "-F", "access_token=$token",
-              "-F", "file=@$setupExe"
-            )
-            & curl.exe @curlArgs
-            Write-Host "`nGitee Release 安装包上传完毕！"
           } else {
-            Write-Warning "未能获取到有效的 Gitee Release ID (releaseId=$releaseId, setupExeExists=$(Test-Path $setupExe))，跳过附件上传。"
+            Write-Host "正在向 Gitee 创建 Release ($tag)..."
+            $createArgs = @(
+              '-X', 'POST', '--form-string', "access_token=$token",
+              '--form-string', "tag_name=$tag",
+              '--form-string', 'target_commitish=master',
+              '--form-string', "name=QuickClip $tag",
+              '--form-string', "body=$giteeBody",
+              '--form-string', 'prerelease=false',
+              "$api/releases"
+            )
+            try {
+              $createJson = Invoke-GiteeCurl -CurlArgs $createArgs -What "创建 Release"
+              Write-Host "Gitee 创建 Release 响应: $createJson"
+              if ($createJson) {
+                $created = $createJson | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($created -and $created.id) { $releaseId = $created.id }
+              }
+            } catch {
+              Write-Host "::warning::创建 Gitee Release 失败: $($_.Exception.Message)"
+            }
           }
 
+          if (-not $releaseId) {
+            throw "未能获取 Gitee Release ID（tag=$tag），跳过附件同步"
+          }
+
+          # 3. 配额保护：Gitee 免费仓库 Release 附件总配额 1GB。
+          #    上传当前版本前删掉更早 Release 的附件，只保留当前版与上一版。
+          $keepIds = @("$releaseId")
+          $previous = @($releases |
+            Where-Object { "$($_.id)" -ne "$releaseId" -and $_.id } |
+            Sort-Object { if ($_.created_at) { [datetime]$_.created_at } else { [datetime]::MinValue } } -Descending |
+            Select-Object -First 1)
+          foreach ($p in $previous) { $keepIds += "$($p.id)" }
+          Write-Host "保留附件的 Release: $($keepIds -join ', ')"
+
+          foreach ($release in $releases) {
+            if (-not $release.id) { continue }
+            if ($keepIds -contains "$($release.id)") { continue }
+
+            $oldAttaches = @(Get-GiteeAttachFiles -ReleaseId "$($release.id)")
+            foreach ($att in $oldAttaches) {
+              if (Test-GiteeSourceArchive -Attach $att) {
+                Write-Host "跳过源码归档/无 id 附件: $($att.name)"
+                continue
+              }
+
+              try {
+                Invoke-GiteeCurl -CurlArgs @(
+                  '-X', 'DELETE', "$api/releases/$($release.id)/attach_files/$($att.id)?access_token=$token"
+                ) -What "删除旧附件 $($att.name)" | Out-Null
+                Write-Host "已删除旧 Release $($release.tag_name) 的附件: $($att.name)"
+              } catch {
+                Write-Host "::warning::删除旧附件失败 $($release.tag_name)/$($att.name): $($_.Exception.Message)"
+              }
+            }
+          }
+
+          # 4. 上传当前版本附件：按 alias → net8 → net10 输出（仅便于人工核对，顺序不影响选包）；
+          #    单个失败不影响其余文件，最后统一报错。
+          $assets = @()
+          foreach ($name in $expectedSetupNames) {
+            $assets += (Get-Item "publish/setup/$name")
+          }
+
+          $existingAttaches = @(Get-GiteeAttachFiles -ReleaseId "$releaseId")
+          foreach ($asset in $assets) {
+            $fileName = $asset.Name
+
+            foreach ($att in $existingAttaches) {
+              if ($att.name -eq $fileName -and $att.id) {
+                try {
+                  Invoke-GiteeCurl -CurlArgs @(
+                    '-X', 'DELETE', "$api/releases/$releaseId/attach_files/$($att.id)?access_token=$token"
+                  ) -What "删除同名旧附件 $fileName" | Out-Null
+                  Write-Host "已清理同名旧附件: $fileName（ID: $($att.id)）"
+                } catch {
+                  Write-Host ("::warning::清理同名旧附件失败 ${fileName}: " + $_.Exception.Message)
+                }
+              }
+            }
+
+            Write-Host ("正在上传 {0}（{1:N1} MB）..." -f $fileName, ($asset.Length / 1MB))
+            try {
+              $uploadJson = Invoke-GiteeCurl -TimeoutSec 1800 -CurlArgs @(
+                '-X', 'POST', '--retry', '3', '--retry-delay', '5',
+                '--form-string', "access_token=$token",
+                '-F', "file=@$($asset.FullName)",
+                "$api/releases/$releaseId/attach_files"
+              ) -What "上传 $fileName"
+              $uploaded = $uploadJson | ConvertFrom-Json -ErrorAction SilentlyContinue
+              if (-not $uploaded -or -not $uploaded.id) {
+                $uploadFailures.Add("$fileName 上传响应缺少附件 id: $uploadJson")
+                continue
+              }
+              Write-Host "已上传: $fileName（附件 ID: $($uploaded.id)）"
+            } catch {
+              $uploadFailures.Add("${fileName}: " + $_.Exception.Message)
+            }
+          }
+
+          if ($uploadFailures.Count -gt 0) {
+            foreach ($failure in $uploadFailures) { Write-Host "::error::Gitee 附件同步失败 $failure" }
+            throw "Gitee 附件同步有 $($uploadFailures.Count) 个文件失败"
+          }
+
+          Write-Host "Gitee Release $tag 同步完成（安装包: $($expectedSetupNames -join ', ')）"

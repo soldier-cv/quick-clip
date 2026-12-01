@@ -1,6 +1,6 @@
 name: CI
 
-# push / PR：编译 + 发布冒烟，不发 Release
+# push / PR：两个运行时各编译 + 测试 + 发布冒烟，不发 Release
 on:
   push:
     branches: [master, main]
@@ -14,32 +14,47 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 同一份源码两个 TFM：net8（存量用户）与 net10 必须都能编译、测试、发布
+        include:
+          - tfm: net8.0-windows10.0.19041.0
+            runtime: '8'
+          - tfm: net10.0-windows10.0.19041.0
+            runtime: '10'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup .NET 8
-        uses: actions/setup-dotnet@v4
+      - name: Setup .NET SDKs (8 + 10)
+        uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Restore
-        run: dotnet restore QuickClip.sln
+        run: dotnet restore QuickClip.sln -p:QuickClipTfm=${{ matrix.tfm }}
 
       - name: Build (Debug)
-        run: dotnet build QuickClip.sln -c Debug --no-restore -warnaserror
+        run: dotnet build QuickClip.sln -c Debug --no-restore -warnaserror -p:QuickClipTfm=${{ matrix.tfm }}
+
+      - name: Test
+        run: dotnet test QuickClip.sln -c Debug --no-build --nologo -p:QuickClipTfm=${{ matrix.tfm }}
 
       - name: Publish smoke (framework-dependent installer payload)
         shell: pwsh
         run: |
-          $fdd = Join-Path $env:RUNNER_TEMP 'qc-fdd'
+          $fdd = Join-Path $env:RUNNER_TEMP 'qc-fdd-net${{ matrix.runtime }}'
           dotnet publish src/QuickClip/QuickClip.csproj `
             -c Release -r win-x64 --self-contained false `
             -p:PublishSingleFile=false `
+            "-p:QuickClipTfm=${{ matrix.tfm }}" `
             -p:Version=1.0.0 `
             -p:AssemblyVersion=1.0.0.0 `
             -p:FileVersion=1.0.0.0 `
             -o $fdd
           $fexe = Join-Path $fdd 'QuickClip.exe'
           if (-not (Test-Path $fexe)) { throw "FDD publish failed: $fexe missing" }
-          Write-Host "OK fdd QuickClip.exe $((Get-Item $fexe).Length) bytes"
+          Write-Host "OK net${{ matrix.runtime }} fdd QuickClip.exe $((Get-Item $fexe).Length) bytes"

@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://dotnet.microsoft.com/download/dotnet/8.0"><img src="https://img.shields.io/badge/.NET-8.0-512BD4.svg" alt=".NET 8"></a>
+  <a href="https://dotnet.microsoft.com/download/dotnet/8.0"><img src="https://img.shields.io/badge/.NET-8.0%20%7C%2010.0-512BD4.svg" alt=".NET 8 / 10"></a>
   <a href="docs/SPECIFICATION.md#五-系统兼容性渲染降级与运行环境"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6.svg" alt="Windows 10 | 11"></a>
   <a href="https://github.com/soldier-cv/quick-clip/stargazers"><img src="https://img.shields.io/github/stars/soldier-cv/quick-clip?style=flat&labelColor=100F0F&label=stars" alt="GitHub Stars"></a>
   <a href="https://github.com/soldier-cv/quick-clip/releases/latest"><img src="https://img.shields.io/github/v/release/soldier-cv/quick-clip?style=flat&labelColor=100F0F&label=release" alt="Latest Release"></a>
@@ -29,9 +29,21 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 
 ## 安装与部署
 
-需要 [.NET 8 桌面运行时 (x64)](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe)。已经装过就跳过。
+同一个版本会同时发三个安装包，功能完全一致，只是要求的 .NET 桌面运行时不同，按你机器上已有的运行时选一个：
 
-下载 `QuickClip-Setup-win-x64.exe`：
+| 安装包 | 要求 | 适合谁 |
+| --- | --- | --- |
+| `QuickClip-Setup-win-x64.exe` | [.NET 8 桌面运行时 (x64)](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe) | **兼容别名**，和 net8 包是同一个文件；v1.4.13 及更早版本自动更新时拿到的就是它 |
+| `QuickClip-net8-win-x64.exe` | [.NET 8 桌面运行时 (x64)](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe) | 已经装过 .NET 8 的用户 |
+| `QuickClip-net10-win-x64.exe` | [.NET 10 桌面运行时 (x64)](https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe) | 已经装 .NET 10 或新装的用户 |
+
+- 三个文件里**只有 `QuickClip-Setup-win-x64.exe` 名字带 `Setup`**：v1.4.13 及更早的客户端按「第一个名字含 Setup 的 exe」选包，而 Release 资产顺序不可依赖（GitHub 按文件名排序），所以旧客户端只会拿到这个 net8 兼容别名。
+- 运行时没装也没关系：安装包会提示并打开官方下载页。
+- 静默安装（`/SILENT`，自动更新用的就是它）在缺少对应运行时时会直接失败退出，所以自动更新只在运行时已就绪的机器上进行。
+- Windows 10 家庭版/专业版不在 .NET 10 的官方支持列表里：net10 安装包在 Win10 上会弹一次确认提示，建议这类机器留在 net8 版本。
+- 客户端只会下载与自身运行时匹配的那个包，不会跨运行时安装。
+
+下载页：
 
 - [Gitee](https://gitee.com/huaxudong/quick-clip/releases)（国内）
 - [GitHub](https://github.com/soldier-cv/quick-clip/releases)
@@ -134,18 +146,37 @@ QuickClip 自己不同步，也不上传。微信输入法、搜狗输入法这�
 
 ## 🛠️ 从源码构建
 
-开发运行环境需安装 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) 及 Windows 10 (1809+) / Windows 11。
+开发运行环境需安装 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（编 net10 包再加装 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)）及 Windows 10 (1809+) / Windows 11。
 
 ```powershell
 # 本地运行与调试
 dotnet run --project src/QuickClip/QuickClip.csproj
 
-# 本地发布 Release 独立包
+# 本地发布 Release 独立包（默认 net8）
 dotnet publish src/QuickClip/QuickClip.csproj -c Release -r win-x64 --self-contained false `
   -p:PublishSingleFile=false -o publish/fdd
+
+# net10 版本：同一份源码换 TFM 再编一次
+dotnet publish src/QuickClip/QuickClip.csproj -c Release -r win-x64 --self-contained false `
+  -p:PublishSingleFile=false -p:QuickClipTfm=net10.0-windows10.0.19041.0 -o publish/fdd-net10
 ```
 
-安装包使用 Inno Setup 编译 `setup/QuickClip.iss`。
+两个 TFM 的编译与测试：
+
+```powershell
+dotnet test QuickClip.sln -p:QuickClipTfm=net8.0-windows10.0.19041.0
+dotnet test QuickClip.sln -p:QuickClipTfm=net10.0-windows10.0.19041.0
+```
+
+安装包使用 Inno Setup 编译 `setup/QuickClip.iss`，运行时主版本与待打包目录通过环境变量传入：
+
+```powershell
+$env:QUICKCLIP_VERSION = '1.5.0'
+$env:QUICKCLIP_RUNTIME_MAJOR = '8'                      # 或 10
+$env:QUICKCLIP_PUBLISH_DIR = (Resolve-Path publish/fdd).Path
+& 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' setup\QuickClip.iss
+# 产出 publish/setup/QuickClip-net8-win-x64.exe
+```
 
 ---
 

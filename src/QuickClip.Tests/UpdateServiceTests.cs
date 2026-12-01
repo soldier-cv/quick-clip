@@ -100,18 +100,30 @@ public class UpdateServiceTests
     }
 
     [Fact]
-    public void FindRestorableUpdate_picks_highest_newer_package()
+    public void FindRestorableUpdate_picks_verified_package_and_ignores_leftover()
     {
         using var dir = new TempUpdateDir();
-        string older = dir.CreatePackage("1.4.12");
-        string newer = dir.CreatePackage("1.4.13");
+        string valid = dir.CreateRealPackage(TestPackageVersion);
+        // 内容还是当前版本，文件名被改成更高的版本号：不能当成新版本。
+        string leftover = dir.CreateRealPackage("9.9.9");
 
-        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { older, newer }, "1.4.11");
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(
+            new[] { leftover, valid }, "1.0.0");
 
         Assert.NotNull(pending);
-        Assert.Equal("1.4.13", pending!.Version);
-        Assert.Equal("v1.4.13", pending.TagName);
-        Assert.Equal(newer, pending.LocalPath);
+        Assert.Equal(TestPackageVersion, pending!.Version);
+        Assert.Equal(valid, pending.LocalPath);
+    }
+
+    [Fact]
+    public void FindRestorableUpdate_rejects_package_renamed_to_a_newer_version()
+    {
+        using var dir = new TempUpdateDir();
+        string leftover = dir.CreateRealPackage("9.9.9");
+
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { leftover }, "1.0.0");
+
+        Assert.Null(pending);
     }
 
     [Fact]
@@ -125,6 +137,415 @@ public class UpdateServiceTests
 
         Assert.Null(pending);
     }
+
+    [Theory]
+    [InlineData("1.0.1", "1.0.4", false)] // 昨天下了 v001，今天远端已是 v004：旧包必须作废
+    [InlineData("1.0.4", "1.0.4", true)]
+    [InlineData("1.0.5", "1.0.4", true)]
+    [InlineData("not-a-version", "1.0.4", true)] // 无法比较时保守复用，不擅自删用户的包
+    public void CanReuseDownloadedPackage_only_reuses_when_remote_is_not_newer(
+        string pendingVersion, string remoteVersion, bool expected)
+    {
+        Assert.Equal(expected, UpdateService.CanReuseDownloadedPackage(pendingVersion, remoteVersion));
+    }
+
+    [Fact]
+    public void PackageVersionAccepts_rejects_renamed_package_but_allows_unknown_version()
+    {
+        using var dir = new TempUpdateDir();
+        string real = dir.CreateRealPackage(TestPackageVersion);
+        Assert.True(UpdateService.PackageVersionAccepts(real, TestPackageVersion));
+        Assert.False(UpdateService.PackageVersionAccepts(real, "9.9.9"));
+
+        string dummy = dir.CreatePackage("1.4.12"); // 没有版本资源
+        Assert.True(UpdateService.PackageVersionAccepts(dummy, "1.4.12"));
+    }
+
+    [Fact]
+    public void IsReusablePackage_requires_version_and_size_agreement()
+    {
+        using var dir = new TempUpdateDir();
+        string real = dir.CreateRealPackage(TestPackageVersion);
+        long size = new FileInfo(real).Length;
+
+        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, size));
+        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, 0));
+        Assert.False(UpdateService.IsReusablePackage(real, TestPackageVersion, size + 1));
+        Assert.False(UpdateService.IsReusablePackage(real, "9.9.9", size));
+
+        string dummy = dir.CreatePackage("1.4.12"); // 没有版本资源时只能靠体积确认
+        Assert.False(UpdateService.IsReusablePackage(dummy, "1.4.12", 0));
+        Assert.True(UpdateService.IsReusablePackage(dummy, "1.4.12", 4096));
+    }
+
+    [Fact]
+    public void IsUsablePackageFile_rejects_missing_and_empty_files()
+    {
+        using var dir = new TempUpdateDir();
+        string tiny = Path.Combine(dir.DirectoryPath, "QuickClip-Setup-1.4.12.exe");
+        File.WriteAllBytes(tiny, new byte[16]);
+
+        Assert.False(UpdateService.IsUsablePackageFile(tiny));
+        Assert.False(UpdateService.IsUsablePackageFile(null));
+        Assert.False(UpdateService.IsUsablePackageFile(Path.Combine(dir.DirectoryPath, "nope.exe")));
+        Assert.True(UpdateService.IsUsablePackageFile(dir.CreatePackage("1.4.12")));
+    }
+
+    /// <summary>
+    /// Gitee 会清理旧 Release 的附件：附件地址 404 后必须能换到 GitHub 同一 tag、同一运行时的直链，
+    /// 不能拿着过期地址一直重试，也不能换到另一个运行时的包。
+    /// </summary>
+    [Fact]
+    public void Fallback_download_url_switches_gitee_to_github_for_same_tag_and_runtime()
+    {
+        var release = new ReleaseInfo
+        {
+            Version = "1.5.0",
+            TagName = "v1.5.0",
+            DownloadUrl = "https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe"
+        };
+
+        string? fallback = UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 8);
+
+        Assert.Equal(
+            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe",
+            fallback);
+
+        string? net10Fallback = UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 10);
+
+        Assert.Equal(
+            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net10-win-x64.exe",
+            net10Fallback);
+    }
+
+    [Fact]
+    public void Fallback_download_url_is_null_for_github_assets()
+    {
+        var release = new ReleaseInfo
+        {
+            Version = "1.5.0",
+            TagName = "v1.5.0",
+            DownloadUrl = "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe"
+        };
+
+        Assert.Null(UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 8));
+    }
+
+    /// <summary>
+    /// 过渡版本的三个资产：legacy alias（= net8 字节副本）+ net8 + net10。
+    /// 只有 alias 的名字含 Setup —— 旧客户端按名字找含 Setup 的 exe，与列表顺序无关。
+    /// </summary>
+    private static List<GitHubAssetDto> TransitionalReleaseAssets() =>
+        new()
+        {
+            new()
+            {
+                Name = UpdateService.LegacyNet8AssetName,
+                BrowserDownloadUrl = "https://example/legacy-alias",
+                Size = 80
+            },
+            new()
+            {
+                Name = UpdateService.SetupAssetName(8),
+                BrowserDownloadUrl = "https://example/net8",
+                Size = 81
+            },
+            new()
+            {
+                Name = UpdateService.SetupAssetName(10),
+                BrowserDownloadUrl = "https://example/net10",
+                Size = 91
+            }
+        };
+
+    /// <summary>
+    /// v1.4.13 的旧选择逻辑原样复刻：assets.Where(IsExe).FirstOrDefault(IsSetup)。
+    /// 旧客户端改不了，只能靠命名让它在过渡版本里命中 legacy alias（= net8）。
+    /// </summary>
+    private static GitHubAssetDto? LegacyPickAsset(IEnumerable<GitHubAssetDto> assets)
+    {
+        static bool IsExe(GitHubAssetDto a) =>
+            a.Name != null && a.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+        static bool IsSetup(GitHubAssetDto a) =>
+            a.Name != null && a.Name.Contains("Setup", StringComparison.OrdinalIgnoreCase);
+
+        return assets.Where(IsExe).FirstOrDefault(IsSetup);
+    }
+
+    /// <summary>GitHub 的 assets 不按上传顺序返回（实测按文件名字母序），这里模拟这个事实。</summary>
+    private static List<GitHubAssetDto> SortByAssetName(List<GitHubAssetDto> assets) =>
+        assets.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    [Fact]
+    public void Legacy_client_fuzzy_pick_hits_the_alias_after_assets_are_sorted_by_name()
+    {
+        var sorted = SortByAssetName(TransitionalReleaseAssets());
+
+        // 按名字排序后 net10 排在最前——正是这次要修掉的坑：旧客户端不能靠顺序保护。
+        Assert.Equal(UpdateService.SetupAssetName(10), sorted[0].Name);
+
+        GitHubAssetDto? picked = LegacyPickAsset(sorted);
+
+        Assert.NotNull(picked);
+        Assert.Equal(UpdateService.LegacyNet8AssetName, picked!.Name);
+        Assert.Equal("https://example/legacy-alias", picked.BrowserDownloadUrl);
+    }
+
+    [Fact]
+    public void Legacy_client_fuzzy_pick_hits_the_alias_in_every_asset_order()
+    {
+        int seen = 0;
+        foreach (List<GitHubAssetDto> permutation in Permutations(TransitionalReleaseAssets()))
+        {
+            seen++;
+            Assert.Equal(UpdateService.LegacyNet8AssetName, LegacyPickAsset(permutation)!.Name);
+        }
+
+        Assert.Equal(6, seen);
+    }
+
+    private static IEnumerable<List<GitHubAssetDto>> Permutations(List<GitHubAssetDto> items)
+    {
+        if (items.Count <= 1)
+        {
+            yield return items;
+            yield break;
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            var rest = items.Where((_, index) => index != i).ToList();
+            foreach (List<GitHubAssetDto> tail in Permutations(rest))
+            {
+                var head = new List<GitHubAssetDto> { items[i] };
+                head.AddRange(tail);
+                yield return head;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(8, "QuickClip-net8-win-x64.exe", 81)]
+    [InlineData(10, "QuickClip-net10-win-x64.exe", 91)]
+    public void PickAsset_selects_exactly_the_package_for_the_running_runtime(
+        int runtimeMajor, string expected, long expectedSize)
+    {
+        GitHubAssetDto? picked = UpdateService.PickAsset(TransitionalReleaseAssets(), runtimeMajor);
+
+        Assert.NotNull(picked);
+        Assert.Equal(expected, picked!.Name);
+        Assert.Equal(expectedSize, picked.Size);
+    }
+
+    [Theory]
+    [InlineData(8, "QuickClip-net8-win-x64.exe")]
+    [InlineData(10, "QuickClip-net10-win-x64.exe")]
+    public void PickAsset_is_independent_of_asset_order(int runtimeMajor, string expected)
+    {
+        // 排序前后都要选到同一份，证明选包不依赖 Release 资产的返回顺序。
+        Assert.Equal(expected, UpdateService.PickAsset(TransitionalReleaseAssets(), runtimeMajor)!.Name);
+        Assert.Equal(
+            expected,
+            UpdateService.PickAsset(SortByAssetName(TransitionalReleaseAssets()), runtimeMajor)!.Name);
+    }
+
+    [Fact]
+    public void PickAsset_net8_falls_back_to_alias_when_the_tagged_package_is_missing()
+    {
+        var assets = new List<GitHubAssetDto>
+        {
+            new() { Name = UpdateService.LegacyNet8AssetName, BrowserDownloadUrl = "https://example/legacy-alias" },
+            new() { Name = UpdateService.SetupAssetName(10), BrowserDownloadUrl = "https://example/net10" }
+        };
+
+        GitHubAssetDto? picked = UpdateService.PickAsset(assets, runtimeMajor: 8);
+
+        Assert.NotNull(picked);
+        Assert.Equal(UpdateService.LegacyNet8AssetName, picked!.Name);
+    }
+
+    [Fact]
+    public void PickAsset_net10_never_falls_back_to_net8_or_alias()
+    {
+        var assets = new List<GitHubAssetDto>
+        {
+            new() { Name = UpdateService.LegacyNet8AssetName, BrowserDownloadUrl = "https://example/legacy-alias" },
+            new() { Name = UpdateService.SetupAssetName(8), BrowserDownloadUrl = "https://example/net8" }
+        };
+
+        Assert.Null(UpdateService.PickAsset(assets, runtimeMajor: 10));
+
+        // 同一份清单里 net8 客户端仍然能拿到自己的包（只是不会串到 net10）
+        Assert.Equal(UpdateService.SetupAssetName(8), UpdateService.PickAsset(assets, runtimeMajor: 8)!.Name);
+    }
+
+    [Fact]
+    public void PickAsset_requires_an_exact_asset_name()
+    {
+        var assets = new List<GitHubAssetDto>
+        {
+            // 名字相近但不是约定名：不能模糊命中
+            new() { Name = "QuickClip-net8-win-x64-backup.exe", BrowserDownloadUrl = "https://example/backup" },
+            new() { Name = "QuickClip-net8-win-x86.exe", BrowserDownloadUrl = "https://example/x86" },
+            new() { Name = "QuickClip-net8-win-x64.zip", BrowserDownloadUrl = "https://example/zip" }
+        };
+
+        Assert.Null(UpdateService.PickAsset(assets, runtimeMajor: 8));
+    }
+
+    [Fact]
+    public void PickAsset_returns_null_when_only_another_runtime_was_published()
+    {
+        var net10Only = new List<GitHubAssetDto>
+        {
+            new() { Name = UpdateService.SetupAssetName(10), BrowserDownloadUrl = "https://example/net10" }
+        };
+
+        Assert.Null(UpdateService.PickAsset(net10Only, runtimeMajor: 8));
+
+        var net8Only = new List<GitHubAssetDto>
+        {
+            new() { Name = UpdateService.SetupAssetName(8), BrowserDownloadUrl = "https://example/net8" }
+        };
+
+        Assert.Null(UpdateService.PickAsset(net8Only, runtimeMajor: 10));
+    }
+
+    [Fact]
+    public void PickAsset_accepts_legacy_name_only_for_net8()
+    {
+        var assets = new List<GitHubAssetDto>
+        {
+            new() { Name = UpdateService.LegacyNet8AssetName, BrowserDownloadUrl = "https://example/legacy" }
+        };
+
+        Assert.NotNull(UpdateService.PickAsset(assets, runtimeMajor: 8));
+        Assert.Null(UpdateService.PickAsset(assets, runtimeMajor: 10));
+    }
+
+    [Theory]
+    [InlineData(8)]
+    [InlineData(10)]
+    public void Setup_asset_name_and_direct_url_follow_the_runtime(int runtimeMajor)
+    {
+        Assert.Equal(
+            $"QuickClip-net{runtimeMajor}-win-x64.exe",
+            UpdateService.SetupAssetName(runtimeMajor));
+
+        Assert.Equal(
+            $"https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net{runtimeMajor}-win-x64.exe",
+            UpdateService.BuildDirectDownloadUrl("v1.5.0", runtimeMajor));
+    }
+
+    [Fact]
+    public void Missing_runtime_asset_message_names_the_runtime_and_published_files()
+    {
+        string message = UpdateService.BuildMissingRuntimeAssetMessage(
+            "v1.5.0", 10, new[] { "QuickClip-net8-win-x64.exe" });
+
+        Assert.Contains("v1.5.0", message);
+        Assert.Contains(".NET 10", message);
+        Assert.Contains("QuickClip-net8-win-x64.exe", message);
+        Assert.Contains("不会跨运行时安装", message);
+    }
+
+    [Fact]
+    public void Current_runtime_selects_its_own_asset()
+    {
+        // 同一个测试在两个 TFM 下各跑一遍：net8 leg 必须选 net8 包，net10 leg 必须选 net10 包。
+        int major = UpdateService.CurrentRuntimeMajor;
+        GitHubAssetDto? picked = UpdateService.PickAsset(TransitionalReleaseAssets(), major);
+
+        Assert.NotNull(picked);
+        Assert.Equal(UpdateService.SetupAssetName(major), picked!.Name);
+    }
+
+    /// <summary>
+    /// 命名不变式：三个产物里**只有** legacy alias 含 Setup。
+    /// 这是旧客户端（按名字找含 Setup 的 exe）不会误选另一个运行时的唯一保证，
+    /// 与 Release 资产返回顺序完全无关。
+    /// </summary>
+    [Fact]
+    public void Only_the_legacy_alias_contains_Setup_in_its_name()
+    {
+        string[] names =
+        {
+            UpdateService.LegacyNet8AssetName,
+            UpdateService.SetupAssetName(8),
+            UpdateService.SetupAssetName(10)
+        };
+
+        string[] withSetup = names
+            .Where(n => n.Contains("Setup", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        Assert.Single(withSetup);
+        Assert.Equal(UpdateService.LegacyNet8AssetName, withSetup[0]);
+        Assert.Equal(3, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    /// <summary>release.yml 必须把三个资产都发出去（GitHub 与 Gitee 各一处）。</summary>
+    [Fact]
+    public void Release_workflow_publishes_all_three_assets()
+    {
+        string workflow = File.ReadAllText(
+            Path.Combine(FindRepoRoot()!, ".github", "workflows", "release.yml"));
+
+        int filesStart = workflow.IndexOf("files: |", StringComparison.Ordinal);
+        Assert.True(filesStart >= 0, "release.yml 里找不到 GitHub Release 的 files 块");
+        int filesEnd = workflow.IndexOf("body_path:", filesStart, StringComparison.Ordinal);
+        Assert.True(filesEnd > filesStart);
+        AssertContainsAll(
+            workflow[filesStart..filesEnd],
+            UpdateService.LegacyNet8AssetName,
+            UpdateService.SetupAssetName(8),
+            UpdateService.SetupAssetName(10));
+
+        int arrayStart = workflow.IndexOf("$expectedSetupNames = @(", StringComparison.Ordinal);
+        Assert.True(arrayStart >= 0, "release.yml 里找不到 Gitee 的附件清单");
+        int arrayEnd = workflow.IndexOf(')', arrayStart);
+        Assert.True(arrayEnd > arrayStart);
+        AssertContainsAll(
+            workflow[arrayStart..arrayEnd],
+            UpdateService.LegacyNet8AssetName,
+            UpdateService.SetupAssetName(8),
+            UpdateService.SetupAssetName(10));
+    }
+
+    private static void AssertContainsAll(string text, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            Assert.True(
+                text.Contains(name, StringComparison.Ordinal),
+                $"release.yml 里缺少发布产物 {name}");
+        }
+    }
+
+    /// <summary>从测试输出目录向上找仓库根（含 QuickClip.sln）。</summary>
+    private static string? FindRepoRoot()
+    {
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "QuickClip.sln")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        return null;
+    }
+
+    /// <summary>测试包里真实的版本号（取自测试输出目录的 QuickClip.exe）。</summary>
+    private static string TestPackageVersion =>
+        UpdateService.NormalizeVersion(
+            FileVersionInfo.GetVersionInfo(TestExePath).FileVersion)!;
+
+    private static string TestExePath => Path.Combine(AppContext.BaseDirectory, "QuickClip.exe");
 
     /// <summary>一次性临时更新目录，测试结束自动删除。</summary>
     private sealed class TempUpdateDir : IDisposable
@@ -143,6 +564,14 @@ public class UpdateServiceTests
         {
             string file = Path.Combine(DirectoryPath, $"QuickClip-Setup-{version}.exe");
             File.WriteAllBytes(file, new byte[4096]);
+            return file;
+        }
+
+        /// <summary>用真实 exe 冒充安装包：带版本信息，用来验证「按包内版本校验」。</summary>
+        public string CreateRealPackage(string fileNameVersion)
+        {
+            string file = Path.Combine(DirectoryPath, $"QuickClip-Setup-{fileNameVersion}.exe");
+            File.Copy(TestExePath, file, overwrite: true);
             return file;
         }
 

@@ -9,7 +9,7 @@
 ## 1. 运行环境事实
 
 - **操作系统与架构**：Windows 10 (1809+, build 17763+) / Windows 11，架构为 `win-x64`。
-- **运行时与技术栈**：.NET 8.0 SDK / Runtime（`net8.0-windows10.0.19041.0`），WPF + WPF-UI 4.3.0 + Windows Forms 混合桌面架构。
+- **运行时与技术栈**：.NET 8 SDK（默认 TFM `net8.0-windows10.0.19041.0`）与 .NET 10 SDK（`-p:QuickClipTfm=net10.0-windows10.0.19041.0`），同一份源码编两份安装包；WPF + WPF-UI 4.3.0 + Windows Forms 混合桌面架构。
 - **本地持久化与数据路径**（统一由 `QuickClip.Services.AppPaths` 维护，禁止硬编码）：
   - 数据根目录：`%LOCALAPPDATA%\QuickClip\`（即 `Environment.SpecialFolder.LocalApplicationData` + `QuickClip`）
   - 本地 SQLite 数据库：`%LOCALAPPDATA%\QuickClip\quickclip.db`（核心表：`clipboard_items`、`snippets`、`image_save_counters`）
@@ -21,7 +21,8 @@
 - **生产入口与端口事实**：
   - 生产入口可执行文件：`QuickClip.exe`
   - 单实例互斥机制：系统级 Win32 Mutex `Local\QuickClip_SingleInstance`（带重试与废弃锁容错），非网络端口监听（无本地 Web/RPC 服务端监听端口，外部暴露端口数为 0）。
-  - 安装包工程：`setup/QuickClip.iss`（使用 Inno Setup 6 编译，产物为 `publish/setup/QuickClip-Setup-win-x64.exe`）。
+  - 安装包工程：`setup/QuickClip.iss`（使用 Inno Setup 6 编译，通过 `QUICKCLIP_RUNTIME_MAJOR` / `QUICKCLIP_PUBLISH_DIR` 参数化；产物为 `publish/setup/QuickClip-net8-win-x64.exe`、`QuickClip-net10-win-x64.exe`，发布时另复制一份与 net8 包字节相同的兼容别名 `QuickClip-Setup-win-x64.exe`）。
+  - 更新包落盘目录 `updates\` 由两个运行时共用，本地文件名必须带运行时（`QuickClip-net{8|10}-{版本}.exe`），恢复/复用/安装前都要核对运行时。
 - **外部网络与依赖真源**：
   - 无自建云端后端；更新检测直连 Gitee Releases API（`https://gitee.com/api/v5/repos/huaxudong/quick-clip/releases/latest`），GitHub Releases 备用降级；
   - 翻译与 OCR：支持 Windows 原生 OCR / 本地 RapidOcrNet 离线引擎，以及可选配置的 OpenAI 兼容第三方模型接口。
@@ -91,6 +92,12 @@
 5. **RapidOcr 模型捆绑打包导致体积膨胀**：
    - 现象：RapidOcrNet 依赖包默认在构建时会拷贝全量拉丁/中文模型至输出目录。
    - 规矩：在 `QuickClip.csproj` 中配置 `RemoveBundledRapidOcrModels` Target 移除内置模型，中文 OCR 统一走按需下载机制。
+6. **两个运行时共用 `updates\` 目录导致跨运行时复用（v1.5.1 修复）**：
+   - 现象：net8 / net10 两个安装共用同一个 `%LOCALAPPDATA%\QuickClip\updates\`；早期落盘名 `QuickClip-Setup-{版本}.exe` 不带运行时，先落盘的 net10 包会被 net8 客户端当成自己的包复用，装到没有 .NET 10 的机器上。
+   - 规矩：本地落盘名必须为 `QuickClip-net{8|10}-{版本}.exe`；`FindRestorableUpdate` / `IsReusablePackage` / `TryApplyPending` 都要核对文件名里的运行时与包内 `VersionInfoOriginalFileName` 的 `-net{N}-` 标记；旧名字只对 net8 生效。
+7. **Release 资产顺序不可依赖（v1.5.1 修复）**：
+   - 现象：GitHub 的 `assets` 按文件名排序而非上传顺序，旧客户端按「第一个名字含 Setup 的 exe」选包时会误选到另一个运行时的包。
+   - 规矩：三个产物里只允许兼容别名 `QuickClip-Setup-win-x64.exe` 含 `Setup`，运行时包命名为 `QuickClip-net8/10-win-x64.exe`，靠命名而不是顺序保证旧客户端只命中别名。
 
 ## 5. 需求台账 / 决策日志
 

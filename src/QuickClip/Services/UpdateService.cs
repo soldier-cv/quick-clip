@@ -22,6 +22,12 @@ public sealed class PendingUpdate
     public required string TagName { get; init; }
     public required string LocalPath { get; init; }
     public required ReleaseChannel Channel { get; init; }
+
+    /// <summary>
+    /// 这个安装包对应的 .NET 主版本（8 / 10）。
+    /// updates 目录是两个运行时共用的，必须显式记录：跨运行时复用包会装到缺运行时的机器上。
+    /// </summary>
+    public required int RuntimeMajor { get; init; }
 }
 
 /// <summary>自动下载更新失败的信息。</summary>
@@ -207,14 +213,15 @@ public sealed class UpdateService : IDisposable
     }
 
     /// <summary>
-    /// 已下载的安装包能否直接复用：包内版本能读就必须与期望一致；
+    /// 已下载的安装包能否直接复用：运行时标记必须一致、包内版本能读就必须与期望一致；
     /// 读不到版本资源时只能靠发布体积确认（否则宁可重下）。
     /// </summary>
-    internal static bool IsReusablePackage(string path, string expectedVersion, long expectedSize)
+    internal static bool IsReusablePackage(
+        string path, string expectedVersion, long expectedSize, int runtimeMajor)
     {
         try
         {
-            if (!IsUsablePackageFile(path))
+            if (!IsUsablePackageFile(path) || !PackageMatchesRuntime(path, runtimeMajor))
             {
                 return false;
             }
@@ -286,11 +293,116 @@ public sealed class UpdateService : IDisposable
         }
     }
 
-    /// <summary>是否存在「版本高于磁盘上已安装版本」的待安装包，可安全提示/安装。</summary>
-    public bool HasActionablePending =>
-        Pending is { } pending &&
+    /// <summary>本地落盘名：QuickClip-net{运行时}-{版本}.exe。</summary>
+    internal const string LocalPackagePrefix = "QuickClip-net";
+
+    /// <summary>
+    /// updates 目录由 net8 / net10 两个安装共用，落盘名必须带运行时，
+    /// 否则先落盘的 net10 包会被 net8 客户端当成自己的包复用。
+    /// </summary>
+    internal static string LocalPackageFileName(int runtimeMajor, string version) =>
+        $"{LocalPackagePrefix}{runtimeMajor}-{version}.exe";
+
+    /// <summary>安装包内嵌的运行时标记（来自安装器 VERSIONINFO 的 OriginalFileName）。</summary>
+    internal static int? ReadEmbeddedRuntimeMajor(string path)
+    {
+        try
+        {
+            string? original = FileVersionInfo.GetVersionInfo(path).OriginalFilename;
+            return ParseRuntimeMajorFromName(original);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>从文件名里取 -net{8|10}- 标记；没有标记返回 null。</summary>
+    internal static int? ParseRuntimeMajorFromName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        string value = Path.GetFileName(name.Trim());
+        int marker = value.IndexOf("-net", StringComparison.OrdinalIgnoreCase);
+        if (marker < 0)
+        {
+            return null;
+        }
+
+        int start = marker + 4;
+        int end = start;
+        while (end < value.Length && char.IsDigit(value[end]))
+        {
+            end++;
+        }
+
+        if (end == start || end >= value.Length || value[end] != '-')
+        {
+            return null;
+        }
+
+        return int.TryParse(value[start..end], out int major) ? major : null;
+    }
+
+    /// <summary>
+    /// 包内嵌的运行时标记是否与当前运行时一致。
+    /// 读到标记就必须相等（把 net10 包改名成 net8 也不会被误用）；
+    /// 读不到标记（老包装器/测试替身）时放行，交给文件名与安装器自身的运行时检测兜底。
+    /// </summary>
+    internal static bool PackageMatchesRuntime(string path, int runtimeMajor)
+    {
+        int? embedded = ReadEmbeddedRuntimeMajor(path);
+        return embedded == null || embedded == runtimeMajor;
+    }
+
+    /// <summary>
+    /// 解析本地安装包名：QuickClip-net{运行时}-{版本}.exe。
+    /// v1.5.0 及更早保存的是 QuickClip-Setup-{版本}.exe，内容固定是 net8 包，只对 net8 放行（避免重下）。
+    /// </summary>
+    internal static bool TryParseLocalPackage(string path, int runtimeMajor, out string version)
+    {
+        version = string.Empty;
+        string name = Path.GetFileName(path);
+        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string prefix = $"{LocalPackagePrefix}{runtimeMajor}-";
+        if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && name.Length > prefix.Length + 4)
+        {
+            version = name[prefix.Length..^4];
+            return true;
+        }
+
+        const string legacyPrefix = "QuickClip-Setup-";
+        if (runtimeMajor == 8 &&
+            name.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase) &&
+            name.Length > legacyPrefix.Length + 4)
+        {
+            version = name[legacyPrefix.Length..^4];
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 这个待安装包能否给指定运行时用：运行时一致（结构 + 包内容）+ 文件可用 + 版本更高。
+    /// 纯函数，跨运行时复用场景直接用它做回归测试。
+    /// </summary>
+    internal static bool CanApplyPending(PendingUpdate pending, int runtimeMajor, string installedVersion) =>
+        pending.RuntimeMajor == runtimeMajor &&
         IsUsablePackageFile(pending.LocalPath) &&
-        IsNewer(pending.Version, InstalledVersion);
+        PackageMatchesRuntime(pending.LocalPath, runtimeMajor) &&
+        IsNewer(pending.Version, installedVersion);
+
+    /// <summary>是否存在「版本高于磁盘上已安装版本」且属于当前运行时的待安装包，可安全提示/安装。</summary>
+    public bool HasActionablePending =>
+        Pending is { } pending && CanApplyPending(pending, CurrentRuntimeMajor, InstalledVersion);
 
     /// <summary>安装目录旁有 QuickClip.installed 才视为安装版（绿色版不得改写自启动）。</summary>
     public static bool IsInstalledCopy()
@@ -849,7 +961,8 @@ public sealed class UpdateService : IDisposable
                 Version = downloaded.Version,
                 TagName = downloaded.TagName,
                 LocalPath = local,
-                Channel = CurrentChannel
+                Channel = CurrentChannel,
+                RuntimeMajor = CurrentRuntimeMajor
             });
             PublishActivity(new UpdateActivity
             {
@@ -981,6 +1094,19 @@ public sealed class UpdateService : IDisposable
             TryDeleteFile(pending.LocalPath);
             SetPending(null);
             message = $"当前已是 v{InstalledVersion}，无需安装 {pending.TagName}";
+            return false;
+        }
+
+        // 跨运行时安装会直接装不上（安装器会检测对应主版本的桌面运行时）：
+        // 在拉起安装器之前就挡下，并删掉不属于当前运行时的包。
+        if (pending.RuntimeMajor != CurrentRuntimeMajor ||
+            !PackageMatchesRuntime(pending.LocalPath, CurrentRuntimeMajor))
+        {
+            DebugLog.Log(
+                $"忽略其它运行时的安装包: {pending.LocalPath}（包 .NET {pending.RuntimeMajor}，当前 .NET {CurrentRuntimeMajor}）");
+            TryDeleteFile(pending.LocalPath);
+            SetPending(null);
+            message = $"该安装包是给 .NET {pending.RuntimeMajor} 准备的，当前运行的是 .NET {CurrentRuntimeMajor}，已丢弃";
             return false;
         }
 
@@ -1139,8 +1265,10 @@ public sealed class UpdateService : IDisposable
         try
         {
             string installed = InstalledVersion;
-            string[] packages = Directory.GetFiles(_paths.UpdatesDir, "QuickClip-Setup-*.exe");
-            PendingUpdate? best = FindRestorableUpdate(packages, installed);
+            // updates 目录是 net8/net10 共用的：这里把两种运行时的包都列出来，
+            // 只挑属于当前运行时的那个，其余的（包括过期/损坏/另一个运行时的）一律清掉。
+            string[] packages = Directory.GetFiles(_paths.UpdatesDir, "QuickClip-*.exe");
+            PendingUpdate? best = FindRestorableUpdate(packages, installed, CurrentRuntimeMajor);
 
             // 旧版本/损坏的安装包只占空间，还可能被误当成「已下载的新版本」，启动时一并清掉。
             foreach (string file in packages)
@@ -1171,23 +1299,30 @@ public sealed class UpdateService : IDisposable
         }
     }
 
-    /// <summary>从更新目录里挑出版本高于 <paramref name="installedVersion"/> 的最佳安装包。</summary>
-    internal static PendingUpdate? FindRestorableUpdate(IEnumerable<string> files, string installedVersion)
+    /// <summary>
+    /// 从更新目录里挑出版本高于 <paramref name="installedVersion"/>、且属于 <paramref name="runtimeMajor"/>
+    /// 的最佳安装包。两个运行时共用 updates 目录，跨运行时复用会把包装到缺运行时的机器上。
+    /// </summary>
+    internal static PendingUpdate? FindRestorableUpdate(
+        IEnumerable<string> files, string installedVersion, int runtimeMajor)
     {
-        const string prefix = "QuickClip-Setup-";
         PendingUpdate? best = null;
         foreach (string file in files)
         {
-            string name = Path.GetFileName(file);
-            if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
-                !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            if (!TryParseLocalPackage(file, runtimeMajor, out string versionPart))
             {
                 continue;
             }
 
-            string versionPart = name.Substring(prefix.Length, name.Length - prefix.Length - 4);
             if (!IsNewer(versionPart, installedVersion) || !IsUsablePackageFile(file))
             {
+                continue;
+            }
+
+            // 文件名与包内嵌标记都必须指向同一个运行时（把 net10 包改名成 net8 名字也会被这里挡下）。
+            if (!PackageMatchesRuntime(file, runtimeMajor))
+            {
+                DebugLog.Log($"跳过其它运行时的安装包: {Path.GetFileName(file)}（当前 .NET {runtimeMajor}）");
                 continue;
             }
 
@@ -1195,7 +1330,7 @@ public sealed class UpdateService : IDisposable
             // 否则旧包会被当成新版本一直顶在「待安装」上（v0.1.25 式劫持）。
             if (!MatchesFileVersion(file, versionPart))
             {
-                DebugLog.Log($"跳过版本不符的残留安装包: {name}（期望 {versionPart}）");
+                DebugLog.Log($"跳过版本不符的残留安装包: {Path.GetFileName(file)}（期望 {versionPart}）");
                 continue;
             }
 
@@ -1206,7 +1341,8 @@ public sealed class UpdateService : IDisposable
                     Version = versionPart,
                     TagName = "v" + versionPart,
                     LocalPath = file,
-                    Channel = ReleaseChannel.Setup
+                    Channel = ReleaseChannel.Setup,
+                    RuntimeMajor = runtimeMajor
                 };
             }
         }
@@ -1219,7 +1355,7 @@ public sealed class UpdateService : IDisposable
     {
         try
         {
-            foreach (string file in Directory.GetFiles(dir, "QuickClip-Setup-*.part"))
+            foreach (string file in Directory.GetFiles(dir, "QuickClip-*.part"))
             {
                 if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) < TimeSpan.FromHours(1))
                 {
@@ -1400,13 +1536,14 @@ public sealed class UpdateService : IDisposable
         }
 
         Directory.CreateDirectory(paths.UpdatesDir);
-        string destName = $"QuickClip-Setup-{release.Version}.exe";
+        // 落盘名带运行时：updates 目录由 net8/net10 共用，同名会互相覆盖、互相复用。
+        string destName = LocalPackageFileName(CurrentRuntimeMajor, release.Version);
         string dest = Path.Combine(paths.UpdatesDir, destName);
         if (File.Exists(dest))
         {
             long existing = new FileInfo(dest).Length;
-            // 体积和包内版本都要对得上才算命中，避免把同名旧包/半截包当成新版本复用。
-            if (IsReusablePackage(dest, release.Version, release.AssetSize))
+            // 运行时标记、体积和包内版本都要对得上才算命中，避免把同名旧包/半截包当成新版本复用。
+            if (IsReusablePackage(dest, release.Version, release.AssetSize, CurrentRuntimeMajor))
             {
                 DebugLog.Log($"复用已下载更新: {destName} ({existing} 字节)");
                 return dest;

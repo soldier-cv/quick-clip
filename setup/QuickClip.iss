@@ -58,6 +58,9 @@ WizardStyle=modern
 SetupIconFile=..\src\QuickClip\Assets\quickclip.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 VersionInfoVersion={#MyAppVersion}.0
+; 客户端按这个内嵌标记核对「包里的运行时」与「当前运行的运行时」是否一致，
+; 防止有人把 net10 安装包改名成 net8 名字后被复用（见 UpdateService.PackageMatchesRuntime）。
+VersionInfoOriginalFileName=QuickClip-net{#MyAppRuntimeMajor}-win-x64.exe
 UsePreviousAppDir=yes
 CloseApplications=yes
 RestartApplications=no

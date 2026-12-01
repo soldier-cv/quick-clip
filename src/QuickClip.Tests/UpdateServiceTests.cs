@@ -83,7 +83,7 @@ public class UpdateServiceTests
         using var dir = new TempUpdateDir();
         string package = dir.CreatePackage("1.4.10");
 
-        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { package }, "1.4.11");
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { package }, "1.4.11", runtimeMajor: 8);
 
         Assert.Null(pending);
     }
@@ -94,7 +94,7 @@ public class UpdateServiceTests
         using var dir = new TempUpdateDir();
         string package = dir.CreatePackage("1.4.11");
 
-        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { package }, "1.4.11");
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { package }, "1.4.11", runtimeMajor: 8);
 
         Assert.Null(pending);
     }
@@ -108,7 +108,7 @@ public class UpdateServiceTests
         string leftover = dir.CreateRealPackage("9.9.9");
 
         PendingUpdate? pending = UpdateService.FindRestorableUpdate(
-            new[] { leftover, valid }, "1.0.0");
+            new[] { leftover, valid }, "1.0.0", runtimeMajor: 8);
 
         Assert.NotNull(pending);
         Assert.Equal(TestPackageVersion, pending!.Version);
@@ -121,7 +121,7 @@ public class UpdateServiceTests
         using var dir = new TempUpdateDir();
         string leftover = dir.CreateRealPackage("9.9.9");
 
-        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { leftover }, "1.0.0");
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { leftover }, "1.0.0", runtimeMajor: 8);
 
         Assert.Null(pending);
     }
@@ -133,9 +133,123 @@ public class UpdateServiceTests
         string tiny = Path.Combine(dir.DirectoryPath, "QuickClip-Setup-1.4.12.exe");
         File.WriteAllBytes(tiny, new byte[16]);
 
-        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { tiny }, "1.4.11");
+        PendingUpdate? pending = UpdateService.FindRestorableUpdate(new[] { tiny }, "1.4.11", runtimeMajor: 8);
 
         Assert.Null(pending);
+    }
+
+    [Theory]
+    [InlineData(8, "QuickClip-net8-1.5.1.exe")]
+    [InlineData(10, "QuickClip-net10-1.5.1.exe")]
+    public void Local_package_name_carries_the_runtime(int runtimeMajor, string expected)
+    {
+        // updates 目录由两个运行时共用：落盘名必须带运行时，否则会互相复用/覆盖。
+        Assert.Equal(expected, UpdateService.LocalPackageFileName(runtimeMajor, "1.5.1"));
+    }
+
+    [Fact]
+    public void FindRestorableUpdate_picks_only_the_package_of_the_running_runtime()
+    {
+        using var dir = new TempUpdateDir();
+        // 两个运行时的包同时躺在共用的 updates 目录里
+        string net8 = dir.CreateRuntimePackage(8, TestPackageVersion);
+        string net10 = dir.CreateRuntimePackage(10, TestPackageVersion);
+
+        PendingUpdate? forNet8 = UpdateService.FindRestorableUpdate(
+            new[] { net8, net10 }, "1.0.0", runtimeMajor: 8);
+        PendingUpdate? forNet10 = UpdateService.FindRestorableUpdate(
+            new[] { net8, net10 }, "1.0.0", runtimeMajor: 10);
+
+        Assert.NotNull(forNet8);
+        Assert.Equal(net8, forNet8!.LocalPath);
+        Assert.Equal(8, forNet8.RuntimeMajor);
+
+        Assert.NotNull(forNet10);
+        Assert.Equal(net10, forNet10!.LocalPath);
+        Assert.Equal(10, forNet10.RuntimeMajor);
+    }
+
+    [Fact]
+    public void FindRestorableUpdate_never_adopts_the_other_runtime_package()
+    {
+        using var dir = new TempUpdateDir();
+        string net8 = dir.CreateRuntimePackage(8, TestPackageVersion);
+        string net10 = dir.CreateRuntimePackage(10, TestPackageVersion);
+
+        Assert.Null(UpdateService.FindRestorableUpdate(new[] { net10 }, "1.0.0", runtimeMajor: 8));
+        Assert.Null(UpdateService.FindRestorableUpdate(new[] { net8 }, "1.0.0", runtimeMajor: 10));
+
+        // v1.5.0 及更早的旧落盘名（QuickClip-Setup-*.exe，内容固定是 net8）只对 net8 有效
+        string legacy = dir.CreateRealPackage(TestPackageVersion);
+        Assert.Null(UpdateService.FindRestorableUpdate(new[] { legacy }, "1.0.0", runtimeMajor: 10));
+        Assert.NotNull(UpdateService.FindRestorableUpdate(new[] { legacy }, "1.0.0", runtimeMajor: 8));
+    }
+
+    [Theory]
+    [InlineData(10, 8)] // net8 客户端不能复用 net10 包
+    [InlineData(8, 10)] // net10 客户端不能复用 net8 包
+    public void Pending_from_another_runtime_is_never_actionable(int packageRuntime, int runningRuntime)
+    {
+        using var dir = new TempUpdateDir();
+        string package = dir.CreateRuntimePackage(packageRuntime, TestPackageVersion);
+
+        var pending = new PendingUpdate
+        {
+            Version = TestPackageVersion,
+            TagName = "v" + TestPackageVersion,
+            LocalPath = package,
+            Channel = ReleaseChannel.Setup,
+            RuntimeMajor = packageRuntime
+        };
+
+        Assert.False(UpdateService.CanApplyPending(pending, runningRuntime, "1.0.0"));
+        Assert.True(UpdateService.CanApplyPending(pending, packageRuntime, "1.0.0"));
+    }
+
+    [Fact]
+    public void Pending_of_the_same_runtime_is_actionable_only_when_newer()
+    {
+        using var dir = new TempUpdateDir();
+        string package = dir.CreateRuntimePackage(8, TestPackageVersion);
+
+        var pending = new PendingUpdate
+        {
+            Version = TestPackageVersion,
+            TagName = "v" + TestPackageVersion,
+            LocalPath = package,
+            Channel = ReleaseChannel.Setup,
+            RuntimeMajor = 8
+        };
+
+        Assert.True(UpdateService.CanApplyPending(pending, 8, "1.0.0"));
+        Assert.False(UpdateService.CanApplyPending(pending, 8, TestPackageVersion));
+    }
+
+    [Theory]
+    [InlineData("QuickClip-net8-1.5.1.exe", 8)]
+    [InlineData("QuickClip-net10-1.5.1.exe", 10)]
+    [InlineData("QuickClip-Setup-win-x64.exe", null)]
+    [InlineData("QuickClip.exe", null)]
+    [InlineData("", null)]
+    public void ParseRuntimeMajorFromName_reads_the_net_marker(string name, int? expected)
+    {
+        Assert.Equal(expected, UpdateService.ParseRuntimeMajorFromName(name));
+    }
+
+    [Fact]
+    public void TryParseLocalPackage_accepts_only_the_running_runtimes_name()
+    {
+        Assert.True(UpdateService.TryParseLocalPackage("QuickClip-net8-1.5.1.exe", 8, out string v8));
+        Assert.Equal("1.5.1", v8);
+
+        Assert.False(UpdateService.TryParseLocalPackage("QuickClip-net10-1.5.1.exe", 8, out _));
+        Assert.False(UpdateService.TryParseLocalPackage("QuickClip-net8-1.5.1.exe", 10, out _));
+        Assert.False(UpdateService.TryParseLocalPackage("QuickClip-net8-1.5.1.zip", 8, out _));
+
+        // 旧落盘名只对 net8 有效（那些版本只有 net8 包）
+        Assert.True(UpdateService.TryParseLocalPackage("QuickClip-Setup-1.5.0.exe", 8, out string legacy));
+        Assert.Equal("1.5.0", legacy);
+        Assert.False(UpdateService.TryParseLocalPackage("QuickClip-Setup-1.5.0.exe", 10, out _));
     }
 
     [Theory]
@@ -168,14 +282,14 @@ public class UpdateServiceTests
         string real = dir.CreateRealPackage(TestPackageVersion);
         long size = new FileInfo(real).Length;
 
-        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, size));
-        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, 0));
-        Assert.False(UpdateService.IsReusablePackage(real, TestPackageVersion, size + 1));
-        Assert.False(UpdateService.IsReusablePackage(real, "9.9.9", size));
+        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, size, runtimeMajor: 8));
+        Assert.True(UpdateService.IsReusablePackage(real, TestPackageVersion, 0, runtimeMajor: 8));
+        Assert.False(UpdateService.IsReusablePackage(real, TestPackageVersion, size + 1, runtimeMajor: 8));
+        Assert.False(UpdateService.IsReusablePackage(real, "9.9.9", size, runtimeMajor: 8));
 
         string dummy = dir.CreatePackage("1.4.12"); // 没有版本资源时只能靠体积确认
-        Assert.False(UpdateService.IsReusablePackage(dummy, "1.4.12", 0));
-        Assert.True(UpdateService.IsReusablePackage(dummy, "1.4.12", 4096));
+        Assert.False(UpdateService.IsReusablePackage(dummy, "1.4.12", 0, runtimeMajor: 8));
+        Assert.True(UpdateService.IsReusablePackage(dummy, "1.4.12", 4096, runtimeMajor: 8));
     }
 
     [Fact]
@@ -201,20 +315,20 @@ public class UpdateServiceTests
         var release = new ReleaseInfo
         {
             Version = "1.5.0",
-            TagName = "v1.5.0",
-            DownloadUrl = "https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe"
+            TagName = "v1.5.1",
+            DownloadUrl = "https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.1/QuickClip-net8-win-x64.exe"
         };
 
         string? fallback = UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 8);
 
         Assert.Equal(
-            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe",
+            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.1/QuickClip-net8-win-x64.exe",
             fallback);
 
         string? net10Fallback = UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 10);
 
         Assert.Equal(
-            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net10-win-x64.exe",
+            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.1/QuickClip-net10-win-x64.exe",
             net10Fallback);
     }
 
@@ -224,8 +338,8 @@ public class UpdateServiceTests
         var release = new ReleaseInfo
         {
             Version = "1.5.0",
-            TagName = "v1.5.0",
-            DownloadUrl = "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net8-win-x64.exe"
+            TagName = "v1.5.1",
+            DownloadUrl = "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.1/QuickClip-net8-win-x64.exe"
         };
 
         Assert.Null(UpdateService.ResolveFallbackDownloadUrl(release, runtimeMajor: 8));
@@ -434,17 +548,17 @@ public class UpdateServiceTests
             UpdateService.SetupAssetName(runtimeMajor));
 
         Assert.Equal(
-            $"https://github.com/soldier-cv/quick-clip/releases/download/v1.5.0/QuickClip-net{runtimeMajor}-win-x64.exe",
-            UpdateService.BuildDirectDownloadUrl("v1.5.0", runtimeMajor));
+            $"https://github.com/soldier-cv/quick-clip/releases/download/v1.5.1/QuickClip-net{runtimeMajor}-win-x64.exe",
+            UpdateService.BuildDirectDownloadUrl("v1.5.1", runtimeMajor));
     }
 
     [Fact]
     public void Missing_runtime_asset_message_names_the_runtime_and_published_files()
     {
         string message = UpdateService.BuildMissingRuntimeAssetMessage(
-            "v1.5.0", 10, new[] { "QuickClip-net8-win-x64.exe" });
+            "v1.5.1", 10, new[] { "QuickClip-net8-win-x64.exe" });
 
-        Assert.Contains("v1.5.0", message);
+        Assert.Contains("v1.5.1", message);
         Assert.Contains(".NET 10", message);
         Assert.Contains("QuickClip-net8-win-x64.exe", message);
         Assert.Contains("不会跨运行时安装", message);
@@ -571,6 +685,15 @@ public class UpdateServiceTests
         public string CreateRealPackage(string fileNameVersion)
         {
             string file = Path.Combine(DirectoryPath, $"QuickClip-Setup-{fileNameVersion}.exe");
+            File.Copy(TestExePath, file, overwrite: true);
+            return file;
+        }
+
+        /// <summary>按当前落盘命名规则造一个带运行时的安装包。</summary>
+        public string CreateRuntimePackage(int runtimeMajor, string version)
+        {
+            string file = Path.Combine(
+                DirectoryPath, UpdateService.LocalPackageFileName(runtimeMajor, version));
             File.Copy(TestExePath, file, overwrite: true);
             return file;
         }

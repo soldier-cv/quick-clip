@@ -171,7 +171,7 @@ dotnet test QuickClip.sln -p:QuickClipTfm=net10.0-windows10.0.19041.0
 安装包使用 Inno Setup 编译 `setup/QuickClip.iss`，运行时主版本与待打包目录通过环境变量传入：
 
 ```powershell
-$env:QUICKCLIP_VERSION = '1.5.0'
+$env:QUICKCLIP_VERSION = '1.5.1'
 $env:QUICKCLIP_RUNTIME_MAJOR = '8'                      # 或 10
 $env:QUICKCLIP_PUBLISH_DIR = (Resolve-Path publish/fdd).Path
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' setup\QuickClip.iss

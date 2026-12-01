@@ -13,7 +13,8 @@ public class UpdateStatusTextTests
             Version = "9.9.9",
             TagName = "v9.9.9",
             LocalPath = "x.exe",
-            Channel = ReleaseChannel.Setup
+            Channel = ReleaseChannel.Setup,
+            RuntimeMajor = 8
         };
 
         string text = UpdateService.ResolveStatusText(
@@ -34,7 +35,8 @@ public class UpdateStatusTextTests
             Version = "1.0.0",
             TagName = "v1.0.0",
             LocalPath = "x.exe",
-            Channel = ReleaseChannel.Setup
+            Channel = ReleaseChannel.Setup,
+            RuntimeMajor = 8
         };
 
         string text = UpdateService.ResolveStatusText(

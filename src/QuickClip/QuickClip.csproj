@@ -1,8 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!--
+    同一份源码按运行时编译两次：默认 net8（存量用户），CI 用
+    -p:QuickClipTfm=net10.0-windows10.0.19041.0 产出 net10 版本。
+    两个安装包同名不同后缀（-net8- / -net10-），由客户端按运行中的运行时选择。
+  -->
   <PropertyGroup>
+    <QuickClipTfm Condition="'$(QuickClipTfm)' == ''">net8.0-windows10.0.19041.0</QuickClipTfm>
+    <TargetFramework>$(QuickClipTfm)</TargetFramework>
+    <QuickClipRuntimeMajor>$([System.Text.RegularExpressions.Regex]::Match('$(QuickClipTfm)', '^net(\d+)\.').Groups[1].Value)</QuickClipRuntimeMajor>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
@@ -12,9 +19,9 @@
     <Description>专为 Windows 打造的现代化、极速、纯离线剪贴板增强工具</Description>
     <RootNamespace>QuickClip</RootNamespace>
     <ApplicationIcon>Assets\quickclip.ico</ApplicationIcon>
-    <Version>1.4.13</Version>
-    <AssemblyVersion>1.4.13.0</AssemblyVersion>
-    <FileVersion>1.4.13.0</FileVersion>
+    <Version>1.5.0</Version>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <FileVersion>1.5.0.0</FileVersion>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -23,10 +30,17 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="QuickClip.Tests" />
+    <!-- 两个 TFM 的产物能通过元数据区分，排障时一眼看出装的是哪份 -->
+    <AssemblyMetadata Include="QuickClipRuntimeMajor" Value="$(QuickClipRuntimeMajor)" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.10" />
+    <!--
+      传递依赖 SQLitePCLRaw.lib.e_sqlite3 2.1.11 带高危漏洞（GHSA-2m69-gcr7-jv3q / CVE-2025-6965），
+      Microsoft.Data.Sqlite 尚未前移下限，这里显式钉到已修复的 2.1.14（同族 core/provider 一起前移）。
+    -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.14" />
     <PackageReference Include="PinYinConverterCore" Version="1.0.2" />
     <PackageReference Include="QRCoder" Version="1.8.0" />
     <PackageReference Include="RapidOcrNet" Version="4.1.0" />

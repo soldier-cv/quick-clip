@@ -1,0 +1,60 @@
+# GitHub Release → Gitee Release 附件镜像同步（通用版，各项目共用）
+#
+# 为什么在 Woodpecker 跑而不在 GitHub Actions 跑：
+#   GitHub 托管 runner 在境外，往 Gitee 上传实测只有 ~15KB/s（27MB 的 APK 要
+#   36-49 分钟，还常中途断开）。本机到 Gitee 上行 1.4MB/s，快约 100 倍。
+#   所以把"上传"搬到本机，GitHub Actions 只负责构建和建 Release。
+#
+# 触发：GitHub Release 创建时（release 事件）+ 页面手动补跑。
+#
+# ⚠️ release 事件下 CI_COMMIT_TAG 是空的（官方：empty if event is not "tag"），
+#    tag 名在 CI_PIPELINE_RELEASE_TITLE 里。手动触发则用页面变量 tag。
+#
+# ⚠️ GitHub 仓库 webhook 必须订阅 release 事件。Woodpecker v3.21 激活仓库时
+#    自动建的 hook 已包含 release；老版本不含，需手工补。核实：
+#    gh api repos/<owner>/<repo>/hooks --jq '.[]|{events:.events}'
+
+when:
+  - event: release
+  - event: manual
+
+steps:
+  - name: sync-to-gitee
+    image: alpine:3.20
+    volumes:
+      # 脚本与凭据从宿主只读挂入：token 不写进仓库，也不进 CI secret
+      - /home/xl/.hermes/scripts:/host-scripts:ro
+      - /home/xl/.hermes/.secrets/gitee.env:/host-secrets/gitee.env:ro
+      - /home/xl/.hermes/.secrets/gh/token:/host-secrets/gh-token:ro
+      # 状态目录与下载目录落宿主：重跑可续，不占容器空间
+      - /var/lib/gitee-sync:/var/lib/gitee-sync
+      - /var/tmp/gitee-sync:/var/tmp/gitee-sync
+    environment:
+      GITEE_ENV_FILE: /host-secrets/gitee.env
+      GH_TOKEN_FILE: /host-secrets/gh-token
+      # 走宿主代理：容器内直连 GitHub API 常超时
+      HTTPS_PROXY: http://172.17.0.1:7897
+      HTTP_PROXY: http://172.17.0.1:7897
+      NO_PROXY: localhost,127.0.0.1,172.17.0.1,gitee.com,foruda.gitee.com
+    commands:
+      # dl-cdn.alpinelinux.org 在本机常不可达，换阿里云源
+      - sed -i 's|dl-cdn.alpinelinux.org|mirrors.aliyun.com|g' /etc/apk/repositories
+      - apk add --no-cache bash curl jq git github-cli
+      - export GH_TOKEN="$$(tr -d '\r\n' < /host-secrets/gh-token)"
+      # release 事件：tag 在 CI_PIPELINE_RELEASE_TITLE；manual：页面变量 tag/deploy_tag
+      - >-
+        TAG="$${CI_PIPELINE_RELEASE_TITLE:-}"
+      - >-
+        if [ -z "$${TAG}" ]; then TAG="$${tag:-}"; fi
+      - >-
+        if [ -z "$${TAG}" ]; then TAG="$${deploy_tag:-}"; fi
+      - >-
+        if [ -z "$${TAG}" ]; then TAG="$${DEPLOY_TAG:-}"; fi
+      # Gitee 侧仓库名 = GitHub 仓库名（本项目两边同名）
+      - >-
+        echo "事件=$${CI_PIPELINE_EVENT:-?} 仓库=$${CI_REPO} tag=$${TAG:-<空，用最新 Release>}"
+      - >-
+        bash /host-scripts/gitee_release_sync.sh
+        --repo "$${CI_REPO}"
+        --gitee-repo "$${CI_REPO_NAME}"
+        $${TAG:+--tag "$$TAG"}

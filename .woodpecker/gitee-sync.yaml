@@ -2,20 +2,27 @@
 #
 # 为什么在 Woodpecker 跑而不在 GitHub Actions 跑：
 #   GitHub 托管 runner 在境外，往 Gitee 上传实测只有 ~15KB/s（27MB 的 APK 要
-#   36-49 分钟，还常中途断开）。本机到 Gitee 上行 1.4MB/s，快约 100 倍。
+#   36-49 分钟，还常中途断开）。本机到 Gitee 上行 1.4MB/s，快约 45-100 倍。
 #   所以把"上传"搬到本机，GitHub Actions 只负责构建和建 Release。
 #
-# 触发：GitHub Release 创建时（release 事件）+ 页面手动补跑。
+# 触发：tag（与 GitHub Actions 发版同源）+ 页面手动补跑。
 #
-# ⚠️ release 事件下 CI_COMMIT_TAG 是空的（官方：empty if event is not "tag"），
-#    tag 名在 CI_PIPELINE_RELEASE_TITLE 里。手动触发则用页面变量 tag。
+# ⚠️ 为什么不用 release 事件（实测结论，别改回去）：
+#   Woodpecker v3.21 的 GitHub hook 是 content_type=form。实测 form 编码下
+#   POST /api/hook 会 400 "failure to parse token from hook"（token 解析失败），
+#   而 push/tag 的同类投递是 204 正常。也就是说 release 事件根本进不来，
+#   且 GitHub 侧只显示一次 400 投递、Woodpecker 侧零 pipeline —— 纯静默，
+#   极易被误判成 yml 写错。tag 事件走的是已验证可用的通道。
 #
-# ⚠️ GitHub 仓库 webhook 必须订阅 release 事件。Woodpecker v3.21 激活仓库时
-#    自动建的 hook 已包含 release；老版本不含，需手工补。核实：
-#    gh api repos/<owner>/<repo>/hooks --jq '.[]|{events:.events}'
+#   代价：tag 触发时 GitHub Actions 才开始构建，附件还不存在。所以脚本内置
+#   「等附件就绪」轮询（GITEE_WAIT_ASSETS_SECONDS，默认 3600s = 1 小时），
+#   等到 assets 非空且每个 size>0 才继续，避免拉到空列表并"成功"留下空壳。
+#
+# ⚠️ 手动触发用页面变量 tag / deploy_tag 指定版本；不填则同步最新 Release。
 
 when:
-  - event: release
+  - event: tag
+    ref: refs/tags/v*
   - event: manual
 
 steps:
@@ -32,6 +39,9 @@ steps:
     environment:
       GITEE_ENV_FILE: /host-secrets/gitee.env
       GH_TOKEN_FILE: /host-secrets/gh-token
+      # 等 GitHub Actions 构建完再拉附件。feisuo 全量构建约 38 分钟，
+      # desk-alarm 约 10 分钟，留 1 小时余量。
+      GITEE_WAIT_ASSETS_SECONDS: "3600"
       # 走宿主代理：容器内直连 GitHub API 常超时
       HTTPS_PROXY: http://172.17.0.1:7897
       HTTP_PROXY: http://172.17.0.1:7897
@@ -41,9 +51,9 @@ steps:
       - sed -i 's|dl-cdn.alpinelinux.org|mirrors.aliyun.com|g' /etc/apk/repositories
       - apk add --no-cache bash curl jq git github-cli
       - export GH_TOKEN="$$(tr -d '\r\n' < /host-secrets/gh-token)"
-      # release 事件：tag 在 CI_PIPELINE_RELEASE_TITLE；manual：页面变量 tag/deploy_tag
+      # tag 事件：CI_COMMIT_TAG；manual：页面变量 tag/deploy_tag（大小写都认）
       - >-
-        TAG="$${CI_PIPELINE_RELEASE_TITLE:-}"
+        TAG="$${CI_COMMIT_TAG:-}"
       - >-
         if [ -z "$${TAG}" ]; then TAG="$${tag:-}"; fi
       - >-

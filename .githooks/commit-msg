@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+ROOT="$(git rev-parse --show-toplevel)"
+for py in python3 python; do
+  if command -v "$py" >/dev/null 2>&1; then
+    exec "$py" "$ROOT/scripts/check-commit-msg.py" "$1"
+  fi
+done
+echo "[警告] 未找到 python3/python，已跳过提交说明检查" >&2

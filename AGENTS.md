@@ -1,5 +1,8 @@
 # QuickClip — Agent 工作规约
 
+技能入口：先读 `skill-ops`，再读 `dev-commons`，再读 `app-desktop`（技能包 github.com/soldier-cv/skills）。
+提交钩子：clone 后执行 `git config core.hooksPath .githooks`（中文提交说明由 commit-msg 钩子检查）。
+
 ## 0. 项目定位
 
 - **定位**：专为 Windows 打造的现代化、极速、纯本地剪贴板历史与生产力增强工具（替代系统 `Win + V`，数据 100% 留存本地 SQLite，不联网上传隐私数据）。
@@ -29,7 +32,7 @@
 
 ## 2. 硬规则
 
-1. **界面严禁堆砌需求说明式自我叙述（§0.2）**：
+1. **界面严禁堆砌需求说明式自我叙述**：
    - 界面所有标签、按钮、ToolTip、设置项严禁出现「本功能实现」「为了满足需求」「免密」「直连」等开发者视角叙述或多余修饰；
    - 错误提示一句话说明「发生了什么+怎么办」，不解释内部实现原理；
    - 验证方式：`git grep -inE '(本功能|为了满足|免密|直连)' src/QuickClip/*.xaml src/QuickClip/Views/*.xaml` 必须 0 命中。

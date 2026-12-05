@@ -32,3 +32,4 @@
 *.db binary
 *.exe binary
 *.dll binary
+.githooks/* text eol=lf

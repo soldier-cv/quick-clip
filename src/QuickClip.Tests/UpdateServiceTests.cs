@@ -599,7 +599,11 @@ public class UpdateServiceTests
         Assert.Equal(3, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
     }
 
-    /// <summary>release.yml 必须把三个资产都发出去（GitHub 与 Gitee 各一处）。</summary>
+    /// <summary>
+    /// release.yml 必须把三个资产都发到 GitHub Release。
+    /// Gitee 附件同步已移到本机 Woodpecker（.woodpecker/gitee-sync.yaml，通用脚本按
+    /// GitHub Release 实际资产镜像，不再在 release.yml 里维护附件清单）。
+    /// </summary>
     [Fact]
     public void Release_workflow_publishes_all_three_assets()
     {
@@ -616,15 +620,11 @@ public class UpdateServiceTests
             UpdateService.SetupAssetName(8),
             UpdateService.SetupAssetName(10));
 
-        int arrayStart = workflow.IndexOf("$expectedSetupNames = @(", StringComparison.Ordinal);
-        Assert.True(arrayStart >= 0, "release.yml 里找不到 Gitee 的附件清单");
-        int arrayEnd = workflow.IndexOf(')', arrayStart);
-        Assert.True(arrayEnd > arrayStart);
-        AssertContainsAll(
-            workflow[arrayStart..arrayEnd],
-            UpdateService.LegacyNet8AssetName,
-            UpdateService.SetupAssetName(8),
-            UpdateService.SetupAssetName(10));
+        // Gitee 镜像通道必须还在：tag 事件触发本机同步流水线
+        string sync = File.ReadAllText(
+            Path.Combine(FindRepoRoot()!, ".woodpecker", "gitee-sync.yaml"));
+        Assert.Contains("event: tag", sync);
+        Assert.Contains("gitee_release_sync.sh", sync);
     }
 
     private static void AssertContainsAll(string text, params string[] names)

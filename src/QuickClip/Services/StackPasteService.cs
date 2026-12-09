@@ -24,6 +24,20 @@ public sealed class StackPasteService : IDisposable
     private volatile bool _isActive;
     private volatile bool _lastPasteInFlight;
     private volatile bool _shouldSuppressPostStackPaste;
+
+    /// <summary>守卫启用时的剪贴板序列号：内容被外部替换（序列号变化）即自动解除守卫。</summary>
+    private uint _suppressArmedSequence;
+
+    /// <summary>守卫进入「清空重试」阶段的时间戳（TickCount64）：兜底超时从此刻起算。</summary>
+    private long _suppressArmedTicks;
+
+    /// <summary>
+    /// 清空重试阶段守卫的最长保留时间；超过即放行，避免 Ctrl+V 永久失效。
+    /// 从粘贴任务完成、序列号记下之后起算，只需覆盖 3 次清空重试（约 1.5s）；
+    /// 在那之前由 LastPasteInFlight 吞键，不受此超时影响。
+    /// </summary>
+    private const long SuppressStaleMilliseconds = 5000;
+
     private int _session;
     private int _suppressPush;
     private Window? _panelWindow;
@@ -33,8 +47,42 @@ public sealed class StackPasteService : IDisposable
     /// <summary>最后一条已出栈、目标窗口尚未读完剪贴板。</summary>
     public bool LastPasteInFlight => _lastPasteInFlight;
 
-    /// <summary>收集栈最后一条出栈后，防重复粘贴守卫是否生效。</summary>
-    public bool ShouldSuppressPostStackPaste => _shouldSuppressPostStackPaste;
+    /// <summary>
+    /// 收集栈最后一条出栈后，防重复粘贴守卫是否生效。
+    /// 三重解除：剪贴板清空完成 / 内容被外部替换（序列号变化）/ 超时兜底（清空失败时）。
+    /// 守卫绝不能把后续所有程序的 Ctrl+V 永久吞掉。
+    /// </summary>
+    public bool ShouldSuppressPostStackPaste
+    {
+        get
+        {
+            if (!_shouldSuppressPostStackPaste)
+            {
+                return false;
+            }
+
+            // 剪贴板内容已不是最后一条（用户新复制 / 其他程序写入）：守卫失去意义，立即解除。
+            // 注入路径的序列号在粘贴完成后才记下（0 表示未就绪），就绪前只靠 LastPasteInFlight 吞键
+            if (_suppressArmedSequence != 0 && NativeClipboard.CurrentSequence != _suppressArmedSequence)
+            {
+                _shouldSuppressPostStackPaste = false;
+                DebugLog.Log("收集栈守卫解除：剪贴板内容已被替换");
+                return false;
+            }
+
+            // 清空一直失败（剪贴板被长期占用）：超时兜底放行，宁可极小概率误贴也不让 Ctrl+V 失效。
+            // 时间戳为 0 表示注入还在进行（序列号未记下），那段时间由 LastPasteInFlight 吞键
+            if (_suppressArmedTicks != 0 &&
+                Environment.TickCount64 - _suppressArmedTicks > SuppressStaleMilliseconds)
+            {
+                _shouldSuppressPostStackPaste = false;
+                DebugLog.Log("收集栈守卫解除：清空超时兜底");
+                return false;
+            }
+
+            return true;
+        }
+    }
 
     /// <summary>重置出栈后的 Ctrl+V 拦截守卫（用户新复制内容或开启新会话时调用）。</summary>
     public void ResetPostStackSuppression()
@@ -491,6 +539,10 @@ public sealed class StackPasteService : IDisposable
             int session = Volatile.Read(ref _session);
             _isActive = false;
             _lastPasteInFlight = true;
+            // 注入路径此刻还没写入剪贴板，序列号要等粘贴任务完成后再取（见 FinishLastItemAsync）；
+            // 在那之前 _lastPasteInFlight 已负责吞键，序列号守卫不参与
+            _suppressArmedSequence = passThrough ? NativeClipboard.CurrentSequence : 0;
+            _suppressArmedTicks = passThrough ? Environment.TickCount64 : 0;
             _shouldSuppressPostStackPaste = true;
             HideHudWithoutActivating();
             NotifyStateChanged();
@@ -537,6 +589,12 @@ public sealed class StackPasteService : IDisposable
         }
 
         _lastPasteInFlight = false;
+        // 注入路径写入完成后才有序号可记；此后外部任何写入都会让序列号变化 → 守卫自动解除。
+        // 兜底超时也从此刻起算，覆盖下面 3 次清空重试的耗时。
+        // 序列号为 0（读不到）时不启用序列号比较，只靠超时兜底
+        uint sequence = NativeClipboard.CurrentSequence;
+        _suppressArmedSequence = sequence;
+        _suppressArmedTicks = Environment.TickCount64;
         // 带轻量重试清空系统剪贴板（避免目标窗口短暂占用导致清空失败）
         bool cleared = false;
         for (int i = 0; i < 3; i++)
@@ -559,10 +617,15 @@ public sealed class StackPasteService : IDisposable
         }
 
         // 剪贴板确实清空后立即解除守卫：否则接下来所有程序的 Ctrl+V 都会被静默吞掉，
-        // 直到用户重新复制一次内容。清理失败时保留守卫，继续防止误贴最后一条。
+        // 直到用户重新复制一次内容。清理失败时保留守卫，继续防止误贴最后一条；
+        // 但守卫自带序列号变化与超时兜底（见 ShouldSuppressPostStackPaste），不会永久吞键。
         if (cleared)
         {
             _shouldSuppressPostStackPaste = false;
+        }
+        else
+        {
+            DebugLog.Log("收集栈退出：剪贴板清空失败，守卫暂留（内容被替换或超时后自动解除）");
         }
     }
 

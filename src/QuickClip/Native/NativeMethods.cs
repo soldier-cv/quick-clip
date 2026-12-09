@@ -140,6 +140,15 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern IntPtr GetOpenClipboardWindow();
 
+    /// <summary>当前剪贴板属主窗口句柄（EmptyClipboard 后为 0）。</summary>
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetClipboardOwner();
+
+    /// <summary>窗口所属线程是否已停止处理消息（卡死判定，纯查询、不发消息、不阻塞）。</summary>
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsHungAppWindow(IntPtr hWnd);
+
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 

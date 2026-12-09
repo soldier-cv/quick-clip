@@ -1,5 +1,6 @@
 using System.IO;
 using QuickClip.Models;
+using QuickClip.Native;
 
 namespace QuickClip.Services;
 
@@ -28,6 +29,8 @@ public sealed class ClipboardPipeline
     /// 捕获超时看门狗：属主进程延迟渲染卡死时原生 GetClipboardData 仍可能阻塞，
     /// 不能无限等（被放弃的线程仍持有剪贴板，无法从这里释放），超时即跳过本次捕获。
     /// 取值放宽到 5s：正常大图编码 + 哈希也可能耗时约 2s，避免误判。
+    /// 第一道防线是 Capture 前的 CanReadSafely 探测（被占用/属主窗口卡死直接跳过，纯查询不阻塞），
+    /// 看门狗只兜底探测之后的极端竞态；被放弃的线程真正结束时会补记日志便于取证。
     /// </summary>
     private const int CaptureTimeoutMilliseconds = 5000;
 
@@ -70,20 +73,29 @@ public sealed class ClipboardPipeline
             var dataTask = StaTask.Run(() => ClipboardDataExtractor.Capture(_paths));
 
             // 超时看门狗：属主进程卡死时读取可能阻塞，等待超限即放弃本次捕获
+            var startedAt = DateTime.UtcNow;
             var finished = await Task.WhenAny(dataTask, Task.Delay(CaptureTimeoutMilliseconds));
             if (finished != dataTask)
             {
-                // 被放弃的任务仍可能落盘预览图：等它真正结束时回收，避免孤儿文件长期堆积
+                // 被放弃的任务仍可能落盘预览图：等它真正结束时回收，避免孤儿文件长期堆积；
+                // 同时补记实际持有时长与当时的占用人，便于事后取证「谁锁死了剪贴板」
                 _ = dataTask.ContinueWith(
                     t =>
                     {
+                        double heldSeconds = (DateTime.UtcNow - startedAt).TotalSeconds;
                         if (t.Status == TaskStatus.RanToCompletion)
                         {
                             TryDeletePreview(t.Result?.PreviewPath);
                         }
+
+                        DebugLog.Log(
+                            $"被放弃的捕获线程已结束：实际耗时 {heldSeconds:F1}s，" +
+                            $"当前占用={NativeClipboard.DescribeOccupant() ?? "无"}");
                     },
                     TaskScheduler.Default);
-                DebugLog.Log($"剪贴板捕获超时（{CaptureTimeoutMilliseconds}ms），可能被其他进程占用，本次跳过");
+                DebugLog.Log(
+                    $"剪贴板捕获超时（{CaptureTimeoutMilliseconds}ms），本次跳过，" +
+                    $"占用={NativeClipboard.DescribeOccupant() ?? "无（可能是本进程挂起的读取）"}");
                 return;
             }
 

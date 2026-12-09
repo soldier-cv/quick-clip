@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -46,6 +47,67 @@ public static class NativeClipboard
 
     /// <summary>当前剪贴板序列号（每次内容变更递增，用于识别自身写入）。</summary>
     public static uint CurrentSequence => NativeMethods.GetClipboardSequenceNumber();
+
+    // ---------- 读取安全探测（全部为非阻塞查询，绝不 OpenClipboard / GetClipboardData） ----------
+
+    /// <summary>
+    /// 本次捕获能否安全读取剪贴板。false 表示必须整体跳过：
+    /// · 剪贴板已被占用（含本进程卡死的读取线程）；
+    /// · 属主窗口已卡死（IsHungAppWindow）。属主可能把内容留在延迟渲染状态，
+    ///   GetClipboardData 会向它发同步渲染请求（WM_RENDERFORMAT），卡死的属主不处理消息
+    ///   就会一直阻塞，而阻塞期间剪贴板保持打开，全系统都无法再 OpenClipboard
+    ///   （复制后贴不出的根源）。
+    /// 探测只用 GetOpenClipboardWindow / GetClipboardOwner / IsHungAppWindow 三个纯查询 API，
+    /// 自身绝不打开剪贴板、绝不触发渲染请求，因此探测本身不可能挂起。
+    /// 占用可能是写入方尚未关闭的瞬时状态（变更通知常在写入方关闭前到达），
+    /// 与读取路径一致做 2 次 × 60ms 的有界短重试，避免误丢正常捕获。
+    /// </summary>
+    public static bool CanReadSafely()
+    {
+        for (int i = 0; i < ReadOpenAttempts; i++)
+        {
+            if (NativeMethods.GetOpenClipboardWindow() == IntPtr.Zero)
+            {
+                break;
+            }
+
+            if (i == ReadOpenAttempts - 1)
+            {
+                return false;
+            }
+
+            Thread.Sleep(OpenRetryDelayMs);
+        }
+
+        IntPtr owner = NativeMethods.GetClipboardOwner();
+        if (owner != IntPtr.Zero && NativeMethods.IsHungAppWindow(owner))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>占用剪贴板的窗口/进程描述（诊断日志用；无人占用时返回 null）。</summary>
+    public static string? DescribeOccupant()
+    {
+        IntPtr hwnd = NativeMethods.GetOpenClipboardWindow();
+        if (hwnd == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+        try
+        {
+            using var p = Process.GetProcessById((int)pid);
+            return $"{p.ProcessName} (PID {pid})";
+        }
+        catch
+        {
+            return $"PID {pid}";
+        }
+    }
 
     /// <summary>CF_TEXT 写入用系统 ANSI 代码页；读取走 UTF-8 / ANSI 双路径，见 ClipboardTextCodec。</summary>
     private static Encoding CreateAnsiEncoding()
@@ -113,7 +175,7 @@ public static class NativeClipboard
             }
         }
 
-        Services.DebugLog.Log($"剪贴板被占用: LastError={lastError}, 占用窗口={hwnd}, 进程={process}");
+        DebugLog.Log($"剪贴板被占用: LastError={lastError}, 占用窗口={hwnd}, 进程={process}");
     }
 
     // ---------- 读取 ----------

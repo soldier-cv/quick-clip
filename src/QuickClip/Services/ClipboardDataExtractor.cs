@@ -39,6 +39,15 @@ public static class ClipboardDataExtractor
     {
         try
         {
+            // 安全探测（纯查询，不打开剪贴板）：被占用或属主窗口卡死时整体跳过。
+            // 卡死属主的延迟渲染会让 GetClipboardData 永久阻塞，被看门狗放弃的线程
+            // 会一直持有剪贴板，导致全系统复制后无法粘贴（见 ClipboardPipeline 看门狗注释）。
+            if (!NativeClipboard.CanReadSafely())
+            {
+                DebugLog.Log($"跳过本次捕获：剪贴板暂不可安全读取，占用={NativeClipboard.DescribeOccupant() ?? "无（属主窗口卡死）"}");
+                return null;
+            }
+
             // 先取序列号再读内容：读取可能耗时，读完再比一次，
             // 若期间剪贴板又变了，本次快照已过期（那次变更会再触发一次通知），直接丢弃。
             uint sequenceBefore = NativeClipboard.CurrentSequence;

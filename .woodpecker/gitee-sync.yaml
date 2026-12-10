@@ -20,6 +20,10 @@
 #
 # ⚠️ 手动触发用页面变量 tag / deploy_tag 指定版本；不填则同步最新 Release。
 
+# 本流水线只跑宿主脚本同步 Release 附件，不读取仓库代码。
+# 关掉默认 clone：GitHub HTTPS clone 偶发 TLS EOF 会把发版同步整条打挂。
+skip_clone: true
+
 when:
   - event: tag
     ref: refs/tags/v*

@@ -605,7 +605,7 @@ public class UpdateServiceTests
     /// GitHub Release 实际资产镜像，不再在 release.yml 里维护附件清单）。
     /// </summary>
     [Fact]
-    public void Release_workflow_publishes_all_three_assets()
+    public void Release_workflow_publishes_all_assets_and_checksums()
     {
         string workflow = File.ReadAllText(
             Path.Combine(FindRepoRoot()!, ".github", "workflows", "release.yml"));
@@ -618,7 +618,8 @@ public class UpdateServiceTests
             workflow[filesStart..filesEnd],
             UpdateService.LegacyNet8AssetName,
             UpdateService.SetupAssetName(8),
-            UpdateService.SetupAssetName(10));
+            UpdateService.SetupAssetName(10),
+            "SHA256SUMS");
 
         // Gitee 镜像通道必须还在：tag 事件触发本机同步流水线
         string sync = File.ReadAllText(
@@ -711,7 +712,7 @@ public class UpdateServiceTests
         }
     }
 
-[Fact]
+    [Fact]
     public void PreferAuthoritativeUpdate_uses_higher_github_release()
     {
         var gitee = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
@@ -772,10 +773,70 @@ public class UpdateServiceTests
 
     [Theory]
     [InlineData("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+    [InlineData("SHA256:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+    [InlineData("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+    [InlineData("sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", null)]
+    [InlineData("sha256:0123456789abcdef", null)]
     [InlineData("md5:deadbeef", null)]
     [InlineData("", null)]
-    public void ParseAssetSha256_reads_github_digest(string digest, string? expected)
+    [InlineData(null, null)]
+    public void ParseAssetSha256_reads_github_digest(string? digest, string? expected)
     {
         Assert.Equal(expected, UpdateService.ParseAssetSha256(digest));
+    }
+
+    [Fact]
+    public void PreferAuthoritativeUpdate_merges_github_digest_and_size_on_same_version()
+    {
+        string sha = new string('a', 64);
+        var gitee = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.5.3",
+            TagName = "v1.5.3",
+            DownloadUrl = "https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.3/QuickClip-net8-win-x64.exe",
+            AssetSize = 0,
+            Sha256 = null
+        });
+        var github = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.5.3",
+            TagName = "v1.5.3",
+            DownloadUrl = "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.3/QuickClip-net8-win-x64.exe",
+            AssetSize = 123456,
+            Sha256 = sha
+        });
+
+        var picked = UpdateService.PreferAuthoritativeUpdate(gitee, github);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, picked.Status);
+        Assert.Contains("gitee.com", picked.Release!.DownloadUrl);
+        Assert.Equal(sha, picked.Release.Sha256);
+        Assert.Equal(123456, picked.Release.AssetSize);
+    }
+
+    [Fact]
+    public void MatchesSha256_and_IsReusablePackage_reject_same_length_tampered_cache()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"qc-sha-{Guid.NewGuid():N}.exe");
+        try
+        {
+            byte[] payload = new byte[2048];
+            for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+            File.WriteAllBytes(temp, payload);
+            string goodSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload)).ToLowerInvariant();
+
+            Assert.True(UpdateService.MatchesSha256(temp, goodSha));
+            Assert.True(UpdateService.MatchesSha256(temp, goodSha.ToUpperInvariant()));
+            Assert.True(UpdateService.MatchesSha256(temp, null));
+            Assert.False(UpdateService.MatchesSha256(temp, new string('0', 64)));
+            Assert.False(UpdateService.MatchesSha256(temp + ".missing", goodSha));
+
+            // 同长度内容不符缓存必须被 IsReusablePackage 拒绝
+            Assert.True(UpdateService.IsReusablePackage(temp, "1.5.3", payload.Length, 8, goodSha));
+            Assert.False(UpdateService.IsReusablePackage(temp, "1.5.3", payload.Length, 8, new string('f', 64)));
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
     }
 }

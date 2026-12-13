@@ -179,8 +179,8 @@ jobs:
             $hash = (Get-FileHash -Algorithm SHA256 -Path $p).Hash.ToLowerInvariant()
             $sums += "$hash  $f"
           }
-          $out = 'publish/setup/SHA256SUMS'
-          Set-Content -Path $out -Value ($sums -join [Environment]::NewLine) -Encoding ascii
+          $out = Join-Path (Get-Location) 'publish/setup/SHA256SUMS'
+          [System.IO.File]::WriteAllText($out, ($sums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
           Get-Content $out
 
       - name: Resolve release notes
@@ -191,19 +191,37 @@ jobs:
           $notes = ""
           if (Test-Path "CHANGELOG.md") {
             $lines = Get-Content "CHANGELOG.md" -Encoding utf8
+            $escapedVer = [regex]::Escape($ver)
             $in = $false
             $buf = @()
             foreach ($l in $lines) {
-              if ($l.Trim().StartsWith("## [$ver]")) {
+              $t = $l.Trim()
+              if ($t -match "^##\s+\[?v?$escapedVer\]?(?:\s|$)") {
                 $in = $true
                 continue
               }
               if ($in) {
-                if ($l.Trim() -match "^##\s+\[") { break }
+                if ($t -match "^##\s+") { break }
                 $buf += $l
               }
             }
             $notes = ($buf -join [Environment]::NewLine).Trim()
+            if ([string]::IsNullOrWhiteSpace($notes)) {
+              $in = $false
+              $buf = @()
+              foreach ($l in $lines) {
+                $t = $l.Trim()
+                if ($t -match "^##\s+\[?(?:Unreleased|未发布)\]?(?:\s|$)") {
+                  $in = $true
+                  continue
+                }
+                if ($in) {
+                  if ($t -match "^##\s+") { break }
+                  $buf += $l
+                }
+              }
+              $notes = ($buf -join [Environment]::NewLine).Trim()
+            }
           }
           if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = (git log -1 --pretty=%B).Trim()
@@ -231,6 +249,7 @@ jobs:
           | `QuickClip-Setup-win-x64.exe` | **兼容别名**，与 net8 包是同一个文件；v1.4.13 及更早版本自动更新时下载的就是它 |
           | `QuickClip-net8-win-x64.exe` | 需要 [.NET 8 桌面运行时 x64](https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe)；已装 .NET 8 的用户选它 |
           | `QuickClip-net10-win-x64.exe` | 需要 [.NET 10 桌面运行时 x64](https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe)；仅建议已装 .NET 10 或新装用户使用 |
+          | `SHA256SUMS` | 三个安装包的 SHA-256 摘要，可用于手动核验完整性 |
 
           - **老版本用户（≤ v1.4.13）**：自动更新会拿到兼容别名（三个文件里只有它名字含 `Setup`，不受 Release 资产排序影响），升级到 net8 版本，无需手动操作。
           - **net10 版本**：只适合新装用户或已经装好 .NET 10 桌面运行时的机器；Windows 10 家庭版/专业版不在 .NET 10 官方支持范围内，安装时会提示，建议继续使用 net8 版本。
@@ -250,8 +269,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          # 三个资产一起发。顺序本身不影响旧客户端（它按名字找含 Setup 的那个，只有 alias 含 Setup），
-          # 这里仍按 alias → net8 → net10 输出，方便人工核对。
+          # 三个安装包与 SHA256SUMS 一起发。顺序本身不影响旧客户端（它按名字找含 Setup 的那个，只有 alias 含 Setup），
+          # 这里仍按 alias → net8 → net10 → SHA256SUMS 输出，方便人工核对。
           files: |
             publish/setup/QuickClip-Setup-win-x64.exe
             publish/setup/QuickClip-net8-win-x64.exe

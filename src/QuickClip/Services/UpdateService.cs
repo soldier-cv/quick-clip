@@ -228,16 +228,16 @@ public sealed class UpdateService : IDisposable
                 return false;
             }
 
-            if (!MatchesSha256(path, expectedSha256))
-            {
-                return false;
-            }
-
             long size = new FileInfo(path).Length;
             string? actual = NormalizeVersion(FileVersionInfo.GetVersionInfo(path).FileVersion);
             if (actual == null)
             {
-                return expectedSize > 0 && size == expectedSize;
+                if (expectedSize <= 0 || size != expectedSize)
+                {
+                    return false;
+                }
+
+                return MatchesSha256(path, expectedSha256);
             }
 
             string? expected = NormalizeVersion(expectedVersion);
@@ -246,7 +246,12 @@ public sealed class UpdateService : IDisposable
                 return false;
             }
 
-            return expectedSize <= 0 || size == expectedSize;
+            if (expectedSize > 0 && size != expectedSize)
+            {
+                return false;
+            }
+
+            return MatchesSha256(path, expectedSha256);
         }
         catch
         {
@@ -657,11 +662,39 @@ public sealed class UpdateService : IDisposable
             return mirrorAvailable;
         }
 
-        if (probe.Status == UpdateCheckStatus.UpdateAvailable
-            && probe.Release != null
-            && IsNewer(probe.Release.Version, mirrorAvailable.Release.Version))
+        if (probe.Status == UpdateCheckStatus.UpdateAvailable && probe.Release != null)
         {
-            return probe;
+            if (IsNewer(probe.Release.Version, mirrorAvailable.Release.Version))
+            {
+                return probe;
+            }
+
+            // 同版本时保留 Gitee 下载地址，把 GitHub 权威摘要与体积并入（两侧安装包字节完全一致）。
+            if (string.Equals(
+                NormalizeVersion(probe.Release.Version),
+                NormalizeVersion(mirrorAvailable.Release.Version),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                string? mergedSha = string.IsNullOrWhiteSpace(mirrorAvailable.Release.Sha256)
+                    ? probe.Release.Sha256
+                    : mirrorAvailable.Release.Sha256;
+                long mergedSize = mirrorAvailable.Release.AssetSize > 0
+                    ? mirrorAvailable.Release.AssetSize
+                    : probe.Release.AssetSize;
+                if (mergedSha != mirrorAvailable.Release.Sha256 || mergedSize != mirrorAvailable.Release.AssetSize)
+                {
+                    return UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+                    {
+                        Version = mirrorAvailable.Release.Version,
+                        TagName = mirrorAvailable.Release.TagName,
+                        DownloadUrl = mirrorAvailable.Release.DownloadUrl,
+                        AssetSize = mergedSize,
+                        Notes = mirrorAvailable.Release.Notes,
+                        AssetNames = mirrorAvailable.Release.AssetNames,
+                        Sha256 = mergedSha
+                    });
+                }
+            }
         }
 
         if (probe.Status == UpdateCheckStatus.Failed)
@@ -933,12 +966,29 @@ public sealed class UpdateService : IDisposable
                 return check;
             }
 
-            // 远端版本与已下载包一致：校验通过就直接复用；远端更高：旧包作废，重新下载。
+            if (!string.IsNullOrWhiteSpace(check.Message))
+            {
+                DebugLog.Log(check.Message);
+            }
+
+            // 远端版本与已下载包一致：校验通过（含 SHA-256 与体积）才复用；远端更高：旧包作废，重新下载。
             if (existing != null)
             {
                 if (CanReuseDownloadedPackage(existing.Version, check.Release.Version))
                 {
-                    if (PackageVersionAccepts(existing.LocalPath, existing.Version))
+                    bool sameVersion = string.Equals(
+                        NormalizeVersion(existing.Version),
+                        NormalizeVersion(check.Release.Version),
+                        StringComparison.OrdinalIgnoreCase);
+                    bool canReuse = sameVersion
+                        ? IsReusablePackage(
+                            existing.LocalPath,
+                            check.Release.Version,
+                            check.Release.AssetSize,
+                            CurrentRuntimeMajor,
+                            check.Release.Sha256)
+                        : PackageVersionAccepts(existing.LocalPath, existing.Version);
+                    if (canReuse)
                     {
                         DebugLog.Log($"复用已下载更新: {existing.TagName}");
                         SetDownloadFailed(null);
@@ -951,7 +1001,7 @@ public sealed class UpdateService : IDisposable
                         return UpdateCheckResult.Ready(existing);
                     }
 
-                    DebugLog.Log($"已下载包与版本号不符，重新下载: {existing.LocalPath}");
+                    DebugLog.Log($"已下载包校验未通过（摘要/体积/版本不符），重新下载: {existing.LocalPath}");
                 }
                 else
                 {
@@ -968,24 +1018,32 @@ public sealed class UpdateService : IDisposable
             }
 
             SetDownloadFailed(null);
+            string downloadingMsg = !string.IsNullOrWhiteSpace(check.Message)
+                && check.Message.Contains("仅确认到 Gitee", StringComparison.Ordinal)
+                ? $"{check.Message}，正在下载…"
+                : FoundNotifyText(check.Release.TagName);
             PublishActivity(new UpdateActivity
             {
                 Phase = UpdatePhase.Downloading,
-                Message = FoundNotifyText(check.Release.TagName),
+                Message = downloadingMsg,
                 TagName = check.Release.TagName
             });
             DebugLog.Log($"发现新版本 {check.Release.TagName}，开始下载 {check.Release.DownloadUrl}");
             NotifyFoundOnce(check.Release.TagName);
 
+            _lastDownloadFailureReason = null;
             var (local, downloaded) = await DownloadWithFallbackAsync(check.Release, _paths);
             if (string.IsNullOrEmpty(local))
             {
+                string reason = string.IsNullOrWhiteSpace(_lastDownloadFailureReason)
+                    ? "网络异常或超时"
+                    : _lastDownloadFailureReason;
                 var failedInfo = new DownloadFailedInfo
                 {
                     Version = downloaded.Version,
                     TagName = downloaded.TagName,
                     DownloadUrl = downloaded.DownloadUrl ?? BuildDirectDownloadUrl(downloaded.TagName, CurrentRuntimeMajor),
-                    ErrorMessage = $"发现新版本 {downloaded.TagName}，但自动下载失败（网络异常或超时）",
+                    ErrorMessage = $"发现新版本 {downloaded.TagName}，但自动下载失败（{reason}）",
                     FailedTimeUtc = DateTime.UtcNow
                 };
                 SetDownloadFailed(failedInfo);
@@ -1463,6 +1521,7 @@ public sealed class UpdateService : IDisposable
         DownloadUrlState state = await ProbeDownloadUrlAsync(release.DownloadUrl);
         if (state != DownloadUrlState.Missing)
         {
+            _lastDownloadFailureReason = null;
             string? local = await DownloadReleaseAsync(release, paths);
             if (local != null)
             {
@@ -1485,8 +1544,10 @@ public sealed class UpdateService : IDisposable
                 DownloadUrl = fallbackUrl,
                 AssetSize = release.AssetSize,
                 Notes = release.Notes,
-                AssetNames = release.AssetNames
+                AssetNames = release.AssetNames,
+                Sha256 = release.Sha256
             };
+            _lastDownloadFailureReason = null;
             string? local = await DownloadReleaseAsync(fallback, paths);
             if (local != null)
             {
@@ -1502,6 +1563,7 @@ public sealed class UpdateService : IDisposable
             && IsNewer(fresh.Release.Version, release.Version))
         {
             DebugLog.Log($"最新版本已是 {fresh.Release.TagName}，改为下载该版本");
+            _lastDownloadFailureReason = null;
             string? local = await DownloadReleaseAsync(fresh.Release, paths);
             if (local != null)
             {
@@ -1688,18 +1750,25 @@ public sealed class UpdateService : IDisposable
                 return null;
             }
 
-            if (File.Exists(dest))
+            // 先对 .part 完成全部完整性校验再原子改名为正式 .exe，避免杀软锁文件残留未校验坏包。
+            if (!MatchesSha256(part, release.Sha256, out string? actualSha))
             {
-                File.Delete(dest);
-            }
-
-            File.Move(part, dest);
-            if (!MatchesSha256(dest, release.Sha256) || !PackageVersionAccepts(dest, release.Version))
-            {
-                DebugLog.Log("下载后校验失败，已丢弃异常文件");
-                TryDeleteFile(dest);
+                DebugLog.Log(
+                    $"下载后 SHA-256 校验失败，已丢弃：expected={release.Sha256} actual={actualSha ?? "读取失败"}");
+                _lastDownloadFailureReason = "安装包校验失败";
+                TryDeleteFile(part);
                 return null;
             }
+
+            if (!PackageVersionAccepts(part, release.Version))
+            {
+                DebugLog.Log($"下载后版本号校验失败（期望 {release.Version}），已丢弃");
+                _lastDownloadFailureReason = "安装包版本校验失败";
+                TryDeleteFile(part);
+                return null;
+            }
+
+            File.Move(part, dest, overwrite: true);
 
             CleanupOldUpdates(paths.UpdatesDir, dest);
             DebugLog.Log($"更新已下载: {destName}");
@@ -1939,8 +2008,14 @@ public sealed class UpdateService : IDisposable
         return value.ToLowerInvariant();
     }
 
-    internal static bool MatchesSha256(string path, string? expectedSha256)
+    private string? _lastDownloadFailureReason;
+
+    internal static bool MatchesSha256(string path, string? expectedSha256) =>
+        MatchesSha256(path, expectedSha256, out _);
+
+    internal static bool MatchesSha256(string path, string? expectedSha256, out string? actualSha256)
     {
+        actualSha256 = null;
         if (string.IsNullOrWhiteSpace(expectedSha256))
         {
             return true;
@@ -1950,8 +2025,8 @@ public sealed class UpdateService : IDisposable
         {
             using var stream = File.OpenRead(path);
             byte[] hash = System.Security.Cryptography.SHA256.HashData(stream);
-            string actual = Convert.ToHexString(hash).ToLowerInvariant();
-            return string.Equals(actual, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase);
+            actualSha256 = Convert.ToHexString(hash).ToLowerInvariant();
+            return string.Equals(actualSha256, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -2064,7 +2139,7 @@ public sealed class ReleaseInfo
     /// <summary>该 Release 实际发布的附件名，用于「没有当前运行时的包」时给出明确提示。</summary>
     public IReadOnlyList<string> AssetNames { get; init; } = Array.Empty<string>();
 
-    /// <summary>发布摘要（GitHub asset digest / SHA256SUMS）。缺省时旧逻辑仍靠体积与 FileVersion。</summary>
+    /// <summary>发布摘要（来自 GitHub asset digest；缺省时退回体积与 FileVersion 校验）。</summary>
     public string? Sha256 { get; init; }
 }
 

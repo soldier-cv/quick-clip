@@ -9,13 +9,13 @@
 
 ## 评估安装包真实性校验
 
-- [x] **结论**：原先下载/复用只核对体积、`FileVersion` 与运行时标记，不等于真实性验证。已：发布侧生成 `SHA256SUMS`；客户端读取 GitHub asset `digest`（`sha256:`）并在复用与下载后校验，失败丢弃。无 digest 的旧 Release / Gitee 仍走原长度+版本校验，旧客户端忽略 `SHA256SUMS` 与 digest 字段。未做 Authenticode（流水线无代码签名证书可钉扎）。
-- [ ] 真实 Windows 上一公开版直升、同长度不符缓存、残留旧包：**未测**（当前环境 Linux）。
+- [x] **结论**：原先下载/复用只核对体积、`FileVersion` 与运行时标记，不等于真实性验证。已：发布侧生成 LF 编码的 `SHA256SUMS`；客户端读取 GitHub asset `digest`（`sha256:`），同版本复核时将权威摘要与体积并入 Gitee 更新包，复用已有 `Pending` 包、回退 GitHub 直链及下载 `.part` 落盘前均校验 SHA-256，失败即丢弃并准确提示校验失败。无 digest 的旧 Release / 纯 Gitee（GitHub 复核失败）仍走原长度+版本校验，旧客户端忽略 `SHA256SUMS` 与 digest 字段。未做 Authenticode（流水线无代码签名证书可钉扎）。
+- [ ] 真实 Windows 上一公开版直升、安装器静默升级闭环：**未测**（待发版后实机验收）。
 
 ### 本轮验收记录
 
 | 项 | 结果 |
 |---|---|
-| `dotnet build`（EnableWindowsTargeting） | 通过 |
-| `UpdateServiceTests` 执行 | **未跑通**：Linux 缺 `Microsoft.WindowsDesktop.App` |
-| 真实 Windows 升级 | **未测** |
+| `dotnet build`（net8）+ `UpdateServiceTests`（含同版本合并摘要、同长度篡改缓存拒绝） | 通过 |
+| `release.yml` 从 `CHANGELOG.md` 提取 `## [Unreleased]` 说明 | 已核验匹配 |
+| 真实 Windows 上一公开版直升 | **未测** |

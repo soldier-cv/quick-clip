@@ -166,6 +166,23 @@ jobs:
           }
           if ($missing.Count -gt 0) { throw "缺少安装包: $($missing -join ', ')" }
 
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $sums = @()
+          foreach ($f in @(
+            'QuickClip-Setup-win-x64.exe',
+            'QuickClip-net8-win-x64.exe',
+            'QuickClip-net10-win-x64.exe')) {
+            $p = Join-Path 'publish/setup' $f
+            if (-not (Test-Path $p)) { throw "生成 SHA256SUMS 时缺少 $p" }
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $p).Hash.ToLowerInvariant()
+            $sums += "$hash  $f"
+          }
+          $out = 'publish/setup/SHA256SUMS'
+          Set-Content -Path $out -Value ($sums -join [Environment]::NewLine) -Encoding ascii
+          Get-Content $out
+
       - name: Resolve release notes
         id: notes
         shell: pwsh
@@ -239,6 +256,7 @@ jobs:
             publish/setup/QuickClip-Setup-win-x64.exe
             publish/setup/QuickClip-net8-win-x64.exe
             publish/setup/QuickClip-net10-win-x64.exe
+            publish/setup/SHA256SUMS
           body_path: ${{ steps.notes.outputs.body_file }}
           generate_release_notes: false
           fail_on_unmatched_files: true

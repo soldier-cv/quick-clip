@@ -710,4 +710,72 @@ public class UpdateServiceTests
             }
         }
     }
+
+[Fact]
+    public void PreferAuthoritativeUpdate_uses_higher_github_release()
+    {
+        var gitee = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.1.0",
+            TagName = "v1.1.0",
+            DownloadUrl = "https://gitee.com/x/a.exe"
+        });
+        var github = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.2.0",
+            TagName = "v1.2.0",
+            DownloadUrl = "https://github.com/x/b.exe"
+        });
+
+        var picked = UpdateService.PreferAuthoritativeUpdate(gitee, github);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, picked.Status);
+        Assert.Equal("1.2.0", picked.Release!.Version);
+    }
+
+    [Fact]
+    public void PreferAuthoritativeUpdate_keeps_gitee_when_probe_fails_and_marks_source()
+    {
+        var gitee = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.1.0",
+            TagName = "v1.1.0",
+            DownloadUrl = "https://gitee.com/x/a.exe"
+        });
+        var probe = UpdateCheckResult.Fail("连接 GitHub API 超时");
+
+        var picked = UpdateService.PreferAuthoritativeUpdate(gitee, probe);
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, picked.Status);
+        Assert.Equal("1.1.0", picked.Release!.Version);
+        Assert.Contains("仅确认到 Gitee", picked.Message);
+    }
+
+    [Fact]
+    public void PreferAuthoritativeUpdate_keeps_gitee_when_github_not_newer()
+    {
+        var gitee = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.2.0",
+            TagName = "v1.2.0",
+            DownloadUrl = "https://gitee.com/x/a.exe"
+        });
+        var github = UpdateCheckResult.UpdateAvailable(new ReleaseInfo
+        {
+            Version = "1.1.0",
+            TagName = "v1.1.0",
+            DownloadUrl = "https://github.com/x/b.exe"
+        });
+
+        var picked = UpdateService.PreferAuthoritativeUpdate(gitee, github);
+        Assert.Equal("1.2.0", picked.Release!.Version);
+        Assert.DoesNotContain("仅确认到 Gitee", picked.Message ?? "");
+    }
+
+    [Theory]
+    [InlineData("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+    [InlineData("md5:deadbeef", null)]
+    [InlineData("", null)]
+    public void ParseAssetSha256_reads_github_digest(string digest, string? expected)
+    {
+        Assert.Equal(expected, UpdateService.ParseAssetSha256(digest));
+    }
 }

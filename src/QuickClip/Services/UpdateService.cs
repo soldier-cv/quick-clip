@@ -99,6 +99,8 @@ public sealed class UpdateService : IDisposable
     private const int MaxRetryAttempts = 7;
 
     private static readonly TimeSpan ApiTimeout = TimeSpan.FromSeconds(6);
+    /// <summary>镜像已有可用新版本时的 GitHub 复核超时。</summary>
+    private static readonly TimeSpan StaleProbeTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan PageFallbackTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan DownloadProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DownloadStallTimeout = TimeSpan.FromSeconds(45);
@@ -217,11 +219,16 @@ public sealed class UpdateService : IDisposable
     /// 读不到版本资源时只能靠发布体积确认（否则宁可重下）。
     /// </summary>
     internal static bool IsReusablePackage(
-        string path, string expectedVersion, long expectedSize, int runtimeMajor)
+        string path, string expectedVersion, long expectedSize, int runtimeMajor, string? expectedSha256 = null)
     {
         try
         {
             if (!IsUsablePackageFile(path) || !PackageMatchesRuntime(path, runtimeMajor))
+            {
+                return false;
+            }
+
+            if (!MatchesSha256(path, expectedSha256))
             {
                 return false;
             }
@@ -590,8 +597,8 @@ public sealed class UpdateService : IDisposable
     /// <summary>
     /// 检查是否有更新版本。
     /// 策略：Gitee API 优先（国内毫秒级直连）；失败时自动降级到 GitHub API 与 GitHub Releases 页面回退。
-    /// Gitee 说「已是最新」时也会再问一次 GitHub：镜像同步可能滞后或失败，
-    /// 只信 Gitee 会把国内用户按在旧版本上（多一次 6 秒上限的小请求，12 小时才一次）。
+    /// Gitee 返回可用新版本或「已是最新」时都会限时复核 GitHub：镜像可能落后但仍高于本机，
+    /// 只信 Gitee 会把国内用户按在中间版本上。
     /// </summary>
     public async Task<UpdateCheckResult> CheckForUpdateAsync()
     {
@@ -599,7 +606,9 @@ public sealed class UpdateService : IDisposable
         var gitee = await TryCheckViaGiteeApiAsync();
         if (gitee.Status == UpdateCheckStatus.UpdateAvailable)
         {
-            return gitee;
+            // 镜像高于本机但仍可能落后权威源：限时对照 GitHub。
+            var probe = await TryCheckViaApiAsync(StaleProbeTimeout);
+            return PreferAuthoritativeUpdate(gitee, probe);
         }
 
         if (gitee.Status == UpdateCheckStatus.UpToDate)
@@ -634,6 +643,40 @@ public sealed class UpdateService : IDisposable
 
         return UpdateCheckResult.Fail(
             $"检查更新失败（已尝试 Gitee 与 GitHub）：{gitee.Message} / {api.Message}。可手动访问 {GiteeReleasesPageUrl} 或 {ReleasesPageUrl}");
+    }
+
+    /// <summary>
+    /// Gitee 已返回可用新版本时，如何对待 GitHub 复核结果。
+    /// 权威源更高 → 采用权威源；复核失败 → 维持镜像并标明仅确认到来源。
+    /// </summary>
+    internal static UpdateCheckResult PreferAuthoritativeUpdate(
+        UpdateCheckResult mirrorAvailable, UpdateCheckResult probe)
+    {
+        if (mirrorAvailable.Status != UpdateCheckStatus.UpdateAvailable || mirrorAvailable.Release == null)
+        {
+            return mirrorAvailable;
+        }
+
+        if (probe.Status == UpdateCheckStatus.UpdateAvailable
+            && probe.Release != null
+            && IsNewer(probe.Release.Version, mirrorAvailable.Release.Version))
+        {
+            return probe;
+        }
+
+        if (probe.Status == UpdateCheckStatus.Failed)
+        {
+            string tag = mirrorAvailable.Release.TagName;
+            string detail = string.IsNullOrWhiteSpace(probe.Message) ? "未完成" : probe.Message!;
+            return new UpdateCheckResult
+            {
+                Status = UpdateCheckStatus.UpdateAvailable,
+                Release = mirrorAvailable.Release,
+                Message = $"发现新版本 {tag}（仅确认到 Gitee；GitHub 复核未完成：{detail}）"
+            };
+        }
+
+        return mirrorAvailable;
     }
 
     private async Task<UpdateCheckResult> TryCheckViaGiteeApiAsync()
@@ -673,14 +716,17 @@ public sealed class UpdateService : IDisposable
         }
     }
 
-    private async Task<UpdateCheckResult> TryCheckViaApiAsync()
+    private Task<UpdateCheckResult> TryCheckViaApiAsync() =>
+        TryCheckViaApiAsync(ApiTimeout);
+
+    private async Task<UpdateCheckResult> TryCheckViaApiAsync(TimeSpan timeout)
     {
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApi);
             ApplyGitHubHeaders(request, api: true);
 
-            using var cts = new CancellationTokenSource(ApiTimeout);
+            using var cts = new CancellationTokenSource(timeout);
             using var response = await _http.SendAsync(request, cts.Token);
             if (!response.IsSuccessStatusCode)
             {
@@ -1543,7 +1589,7 @@ public sealed class UpdateService : IDisposable
         {
             long existing = new FileInfo(dest).Length;
             // 运行时标记、体积和包内版本都要对得上才算命中，避免把同名旧包/半截包当成新版本复用。
-            if (IsReusablePackage(dest, release.Version, release.AssetSize, CurrentRuntimeMajor))
+            if (IsReusablePackage(dest, release.Version, release.AssetSize, CurrentRuntimeMajor, release.Sha256))
             {
                 DebugLog.Log($"复用已下载更新: {destName} ({existing} 字节)");
                 return dest;
@@ -1648,6 +1694,13 @@ public sealed class UpdateService : IDisposable
             }
 
             File.Move(part, dest);
+            if (!MatchesSha256(dest, release.Sha256) || !PackageVersionAccepts(dest, release.Version))
+            {
+                DebugLog.Log("下载后校验失败，已丢弃异常文件");
+                TryDeleteFile(dest);
+                return null;
+            }
+
             CleanupOldUpdates(paths.UpdatesDir, dest);
             DebugLog.Log($"更新已下载: {destName}");
             return dest;
@@ -1704,7 +1757,8 @@ public sealed class UpdateService : IDisposable
             AssetNames = dto.Assets?
                 .Where(a => !string.IsNullOrEmpty(a.Name))
                 .Select(a => a.Name!)
-                .ToArray() ?? Array.Empty<string>()
+                .ToArray() ?? Array.Empty<string>(),
+            Sha256 = ParseAssetSha256(asset?.Digest)
         };
     }
 
@@ -1855,6 +1909,56 @@ public sealed class UpdateService : IDisposable
     internal static bool CanReuseDownloadedPackage(string pendingVersion, string remoteVersion) =>
         !IsNewer(remoteVersion, pendingVersion);
 
+    internal static string? ParseAssetSha256(string? digest)
+    {
+        if (string.IsNullOrWhiteSpace(digest))
+        {
+            return null;
+        }
+
+        string value = digest.Trim();
+        const string prefix = "sha256:";
+        if (value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            value = value[prefix.Length..].Trim();
+        }
+
+        if (value.Length != 64)
+        {
+            return null;
+        }
+
+        foreach (char c in value)
+        {
+            if (!char.IsAsciiHexDigit(c))
+            {
+                return null;
+            }
+        }
+
+        return value.ToLowerInvariant();
+    }
+
+    internal static bool MatchesSha256(string path, string? expectedSha256)
+    {
+        if (string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(path);
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(stream);
+            string actual = Convert.ToHexString(hash).ToLowerInvariant();
+            return string.Equals(actual, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>比较两个版本号（x.y.z），candidate 大于 current 时为 true。</summary>
     internal static bool IsNewer(string candidate, string current)
     {
@@ -1959,6 +2063,9 @@ public sealed class ReleaseInfo
 
     /// <summary>该 Release 实际发布的附件名，用于「没有当前运行时的包」时给出明确提示。</summary>
     public IReadOnlyList<string> AssetNames { get; init; } = Array.Empty<string>();
+
+    /// <summary>发布摘要（GitHub asset digest / SHA256SUMS）。缺省时旧逻辑仍靠体积与 FileVersion。</summary>
+    public string? Sha256 { get; init; }
 }
 
 internal sealed class GitHubReleaseDto
@@ -1986,4 +2093,7 @@ internal sealed class GitHubAssetDto
 
     [JsonPropertyName("size")]
     public long Size { get; set; }
+
+    [JsonPropertyName("digest")]
+    public string? Digest { get; set; }
 }

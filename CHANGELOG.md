@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-13
+
 ### 修复
 
 - 更新检查：Gitee 报可用新版本时限时复核 GitHub，同版本合并 GitHub 权威摘要与体积，复用已下载包及回退直链均校验 SHA-256，下载阶段先校验 `.part` 再落盘正式 `.exe`；发版附带 LF 编码的 `SHA256SUMS` 并为 `release.yml` 补充 `## [Unreleased]` 变更说明回退提取。

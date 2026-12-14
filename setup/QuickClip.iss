@@ -99,7 +99,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-clipboard"; Flags: run
 var
   WasInstalledBefore: Boolean;
 
-function GetLaunchParameters: String;
+function GetLaunchParameters(Param: String): String;
 begin
   if WasInstalledBefore then
     Result := '--after-upgrade'

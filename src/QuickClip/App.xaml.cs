@@ -15,6 +15,9 @@ public partial class App : System.Windows.Application
     private Mutex? _mutex;
     private AppServices? _services;
 
+    /// <summary>安装包 [Run] 传入：本次启动紧随升级安装完成，决定窗口显隐策略。</summary>
+    private const string AfterUpgradeArgument = "--after-upgrade";
+
     protected override void OnStartup(System.Windows.StartupEventArgs e)
     {
         // 全局异常兜底：记录日志，UI 线程异常不直接崩溃
@@ -24,7 +27,8 @@ public partial class App : System.Windows.Application
         SessionEnding += OnSessionEnding;
 
         bool fromAutostart = HasAutostartArg(e.Args);
-        DebugLog.Log($"开始启动 QuickClip: pid={Environment.ProcessId}, autostart={fromAutostart}, args=[{string.Join(", ", e.Args)}]");
+        bool afterUpgrade = HasAfterUpgradeArg(e.Args);
+        DebugLog.Log($"开始启动 QuickClip: pid={Environment.ProcessId}, autostart={fromAutostart}, afterUpgrade={afterUpgrade}, args=[{string.Join(", ", e.Args)}]");
 
         // 卸载/维护入口：按接管前快照还原系统剪贴板状态后立即退出（不参与单实例判定）
         if (HasRestoreClipboardArg(e.Args))
@@ -79,6 +83,8 @@ public partial class App : System.Windows.Application
             // 表现为「重启后按 Win+V 面板能开，但历史里一条都没有」。
             IntPtr handle = new WindowInteropHelper(window).EnsureHandle();
             DebugLog.Log($"主窗口句柄已创建: {handle}");
+            // 构造期无句柄时 PositionWindow 只能按系统 DPI / 鼠标所在屏估算；句柄就绪后按真实 DPI 重定位。
+            window.ApplyInitialPosition();
 
             if (!_services.Initialize(fromAutostart))
             {
@@ -87,26 +93,22 @@ public partial class App : System.Windows.Application
                 return;
             }
 
-            // 首次手动启动展示主窗口，便于用户了解工具已就绪；开机自启动则静默驻留托盘待命
-            if (!fromAutostart)
+            if (afterUpgrade)
             {
+                // 升级重启：未置顶保持最小化，置顶则按原位恢复（由 OpenAfterUpgrade 内部判定）。
+                ScheduleIdleWarmUp(window);
+                window.OpenAfterUpgrade();
+            }
+            else if (!fromAutostart)
+            {
+                // 首次手动启动展示主窗口，便于用户了解工具已就绪。
                 window.Show();
                 window.Activate();
             }
             else
             {
                 DebugLog.Log("开机自启动：保持后台静默运行，安排空闲静默预热");
-                // 延迟 1.5 秒（避开系统开机启动高峰、等待数据库异步加载与托盘就绪），在 UI 线程空闲时静默预热
-                _ = Task.Delay(1500).ContinueWith(_ =>
-                {
-                    var dispatcher = window.Dispatcher;
-                    if (dispatcher is { HasShutdownStarted: false })
-                    {
-                        dispatcher.BeginInvoke(
-                            System.Windows.Threading.DispatcherPriority.ApplicationIdle,
-                            new Action(() => window.WarmUp()));
-                    }
-                });
+                ScheduleIdleWarmUp(window);
             }
         }
         catch (Exception ex)
@@ -164,6 +166,37 @@ public partial class App : System.Windows.Application
         DebugLog.Log($"系统会话结束 ({e.ReasonSessionEnding})，退出进程");
         _services?.MainWindow?.PrepareForSystemExit();
         Shutdown();
+    }
+
+    /// <summary>
+    /// 空闲时静默预热：延迟 1.5 秒（避开开机/升级后的启动高峰、等待数据库与托盘就绪），
+    /// 在 UI 线程空闲时预热渲染管线，消除首次 Win+V 的冷启动延迟。
+    /// </summary>
+    private static void ScheduleIdleWarmUp(MainWindow window)
+    {
+        _ = Task.Delay(1500).ContinueWith(_ =>
+        {
+            var dispatcher = window.Dispatcher;
+            if (dispatcher is { HasShutdownStarted: false })
+            {
+                dispatcher.BeginInvoke(
+                    System.Windows.Threading.DispatcherPriority.ApplicationIdle,
+                    new Action(() => window.WarmUp()));
+            }
+        });
+    }
+
+    private static bool HasAfterUpgradeArg(string[] args)
+    {
+        foreach (string arg in args)
+        {
+            if (string.Equals(arg, AfterUpgradeArgument, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool HasAutostartArg(string[] args)

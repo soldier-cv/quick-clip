@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using QuickClip.Models;
+using QuickClip.Native;
 using QuickClip.Services;
 using QuickClip.ViewModels;
 using Wpf.Ui.Controls;
@@ -168,9 +169,9 @@ public partial class MainWindow : FluentWindow
         _viewModel.StatusText = message;
     }
 
-    private static readonly uint WmShowQuickClip = QuickClip.Native.NativeMethods.RegisterWindowMessage("QUICKCLIP_SHOW_WINDOW_MSG");
-    private static readonly uint WmExitQuickClip = QuickClip.Native.NativeMethods.RegisterWindowMessage("QUICKCLIP_EXIT_INSTANCE_MSG");
-    private static readonly uint WmTaskbarCreated = QuickClip.Native.NativeMethods.RegisterWindowMessage("TaskbarCreated");
+    private static readonly uint WmShowQuickClip = NativeMethods.RegisterWindowMessage("QUICKCLIP_SHOW_WINDOW_MSG");
+    private static readonly uint WmExitQuickClip = NativeMethods.RegisterWindowMessage("QUICKCLIP_EXIT_INSTANCE_MSG");
+    private static readonly uint WmTaskbarCreated = NativeMethods.RegisterWindowMessage("TaskbarCreated");
 
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -183,10 +184,10 @@ public partial class MainWindow : FluentWindow
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == QuickClip.Native.NativeMethods.WM_ACTIVATE)
+        if (msg == NativeMethods.WM_ACTIVATE)
         {
             int wa = (int)(wParam.ToInt64() & 0xFFFF);
-            if (wa == QuickClip.Native.NativeMethods.WA_INACTIVE)
+            if (wa == NativeMethods.WA_INACTIVE)
             {
                 // 失焦时 lParam 是即将成为前台的窗口：这是置顶便签场景下最可靠的目标来源
                 if (lParam != IntPtr.Zero)
@@ -200,7 +201,7 @@ public partial class MainWindow : FluentWindow
             }
             else if (!_services.Paste.HasValidTargetWindow())
             {
-                IntPtr next = QuickClip.Native.NativeMethods.FindNextPasteTarget(
+                IntPtr next = NativeMethods.FindNextPasteTarget(
                     hwnd, (uint)Environment.ProcessId);
                 if (next != IntPtr.Zero)
                 {
@@ -360,10 +361,10 @@ public partial class MainWindow : FluentWindow
         }
 
         // 检查当前前台窗口是否属于本应用自身进程（包括子窗口、右键菜单、系统提示框、贴图等）
-        IntPtr fg = QuickClip.Native.NativeMethods.GetForegroundWindow();
+        IntPtr fg = NativeMethods.GetForegroundWindow();
         if (fg != IntPtr.Zero)
         {
-            QuickClip.Native.NativeMethods.GetWindowThreadProcessId(fg, out uint pid);
+            NativeMethods.GetWindowThreadProcessId(fg, out uint pid);
             if (pid == (uint)Environment.ProcessId)
             {
                 DebugLog.Log($"忽略失焦隐藏：当前前台窗口 (hwnd={fg}) 属于本进程自身");
@@ -456,6 +457,31 @@ public partial class MainWindow : FluentWindow
     }
 
     /// <summary>
+    /// 升级后恢复窗口：未置顶保持最小化（静默驻留托盘），置顶则按托盘点击方式在原位打开。
+    /// 放在此处由启动流程调用，避免升级重启走裸 Show 时沿用构造期的估算坐标弹出。
+    /// </summary>
+    public void OpenAfterUpgrade()
+    {
+        if (!_services.Settings.WindowAlwaysOnTop)
+        {
+            DebugLog.Log("升级后窗口未置顶：保持最小化，不弹出面板");
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.Invoke(OpenAfterUpgrade);
+            return;
+        }
+
+        DebugLog.Log("升级后窗口置顶：按托盘点击方式在原位恢复");
+        ShowWindow();
+    }
+
+    /// <summary>句柄就绪后按真实 DPI 重新定位，纠正构造期无句柄时按系统 DPI / 鼠标屏估算的偏差。</summary>
+    public void ApplyInitialPosition() => PositionWindow();
+
+    /// <summary>
     /// 开机自启动静默预热：在屏幕可见区域外触发一次布局测量与渲染管线初始化，
     /// 提前完成 XAML 视觉树构建、数据模板解析与 JIT 编译，
     /// 消除用户首次按 Win+V 时的冷启动延迟。
@@ -533,12 +559,12 @@ public partial class MainWindow : FluentWindow
         var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         if (handle != IntPtr.Zero)
         {
-            const uint flags = QuickClip.Native.NativeMethods.SWP_NOMOVE |
-                               QuickClip.Native.NativeMethods.SWP_NOSIZE |
-                               QuickClip.Native.NativeMethods.SWP_SHOWWINDOW;
-            QuickClip.Native.NativeMethods.SetWindowPos(
-                handle, QuickClip.Native.NativeMethods.HWND_TOPMOST, 0, 0, 0, 0, flags);
-            bool foreground = QuickClip.Native.NativeMethods.ForceForeground(handle);
+            const uint flags = NativeMethods.SWP_NOMOVE |
+                               NativeMethods.SWP_NOSIZE |
+                               NativeMethods.SWP_SHOWWINDOW;
+            NativeMethods.SetWindowPos(
+                handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0, flags);
+            bool foreground = NativeMethods.ForceForeground(handle);
             DebugLog.Log($"热键唤起 ForceForeground={foreground}，宽限内保持 TOPMOST");
             ScheduleHotkeyTopmostDemote();
         }
@@ -587,15 +613,15 @@ public partial class MainWindow : FluentWindow
     private void ApplyTopmostState(IntPtr handle)
     {
         bool pinned = _services.Settings.WindowAlwaysOnTop;
-        QuickClip.Native.NativeMethods.SetWindowPos(
+        NativeMethods.SetWindowPos(
             handle,
-            pinned ? QuickClip.Native.NativeMethods.HWND_TOPMOST : QuickClip.Native.NativeMethods.HWND_NOTOPMOST,
+            pinned ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
             0, 0, 0, 0,
-            QuickClip.Native.NativeMethods.SWP_NOMOVE |
-            QuickClip.Native.NativeMethods.SWP_NOSIZE |
-            QuickClip.Native.NativeMethods.SWP_NOACTIVATE |
-            QuickClip.Native.NativeMethods.SWP_NOOWNERZORDER |
-            QuickClip.Native.NativeMethods.SWP_NOSENDCHANGING);
+            NativeMethods.SWP_NOMOVE |
+            NativeMethods.SWP_NOSIZE |
+            NativeMethods.SWP_NOACTIVATE |
+            NativeMethods.SWP_NOOWNERZORDER |
+            NativeMethods.SWP_NOSENDCHANGING);
     }
 
     private void HideWindow()
@@ -1033,7 +1059,7 @@ public partial class MainWindow : FluentWindow
         if (!_services.Paste.HasValidTargetWindow())
         {
             var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            IntPtr next = QuickClip.Native.NativeMethods.FindNextPasteTarget(
+            IntPtr next = NativeMethods.FindNextPasteTarget(
                 handle, (uint)Environment.ProcessId);
             if (next != IntPtr.Zero)
             {
@@ -1347,6 +1373,20 @@ public partial class MainWindow : FluentWindow
             }
         }
 
+        // 冷启动时窗口尚未接入 PresentationSource（EnsureHandle 也不会建立它），
+        // 此时不能退回 1.0——否则 WorkingArea 的物理像素被当成 DIP，定位偏 1.5 倍。
+        // Win10 1607+ 用 GetDpiForWindow 取真实 DPI，这是升级重启/首次 Show 前的唯一可靠来源。
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        uint dpi = hwnd != IntPtr.Zero
+            ? NativeMethods.GetDpiForWindow(hwnd)
+            : NativeMethods.GetDpiForSystem();
+        if (dpi > 0)
+        {
+            dpiX = dpi / NativeMethods.DefaultDpi;
+            dpiY = dpiX;
+            return;
+        }
+
         dpiX = 1.0;
         dpiY = 1.0;
     }
@@ -1611,7 +1651,7 @@ public partial class MainWindow : FluentWindow
             var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(300);
             while (DateTime.UtcNow < deadline)
             {
-                if (!QuickClip.Native.NativeMethods.IsKeyDown(QuickClip.Native.NativeMethods.VK_LBUTTON))
+                if (!NativeMethods.IsKeyDown(NativeMethods.VK_LBUTTON))
                 {
                     break;
                 }

@@ -229,6 +229,16 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
 
+    /// <summary>查询窗口所属显示器的有效 DPI（Win10 1607+），冷启动窗口尚未接入 PresentationSource 时用它取真实缩放。</summary>
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    /// <summary>查询系统 DPI（Win10 1607+），无窗口句柄时的兜底。</summary>
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForSystem();
+
+    public const double DefaultDpi = 96.0;
+
     /// <summary>低级键盘钩子回调委托。</summary>
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 

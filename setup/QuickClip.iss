@@ -86,7 +86,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "QuickClip"; ValueData: """{app}\{#MyAppExeName}"" --autostart"; Flags: uninsdeletevalue; Check: HasAutoStartValue
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
+Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetLaunchParameters}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
 [UninstallRun]
 ; 卸载前按接管前快照还原系统剪贴板状态（Windows 剪贴板历史 + Explorer Win+V），
@@ -94,6 +94,19 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-clipboard"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreSystemClipboard"
 
 [Code]
+; 升级 vs 全新安装：仅升级重启才传 --after-upgrade，避免首次安装不弹欢迎窗口。
+; AppId 即卸载注册表键名（去掉 Inno 的字面量转义双大括号）。
+var
+  WasInstalledBefore: Boolean;
+
+function GetLaunchParameters: String;
+begin
+  if WasInstalledBefore then
+    Result := '--after-upgrade'
+  else
+    Result := '';
+end;
+
 function DotNetDesktopRuntimeInstalled: Boolean;
 var
   FindRec: TFindRec;
@@ -130,6 +143,10 @@ function InitializeSetup: Boolean;
 var
   ErrCode: Integer;
 begin
+  WasInstalledBefore :=
+    RegKeyExists(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A3F8C2E1-7B94-4D56-9E21-8C4B0A1D5F27}_is1') or
+    RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A3F8C2E1-7B94-4D56-9E21-8C4B0A1D5F27}_is1') or
+    FileExists(ExpandConstant('{app}\{#MyAppExeName}'));
   Result := True;
   if not DotNetDesktopRuntimeInstalled then
   begin

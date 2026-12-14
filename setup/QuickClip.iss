@@ -94,8 +94,8 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "{code:GetLaunchParameters}"; Des
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--restore-clipboard"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreSystemClipboard"
 
 [Code]
-; 升级 vs 全新安装：仅升级重启才传 --after-upgrade，避免首次安装不弹欢迎窗口。
-; AppId 即卸载注册表键名（去掉 Inno 的字面量转义双大括号）。
+// 升级 vs 全新安装：仅升级重启才传 --after-upgrade，避免首次安装不弹欢迎窗口。
+// AppId 即卸载注册表键名（去掉 Inno 的字面量转义双大括号）。
 var
   WasInstalledBefore: Boolean;
 

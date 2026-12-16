@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 更新校验：附件没有 digest 时（Gitee 附件、GitHub 复核失败的纯 Gitee 路径、GitHub 页面回退），改为下载同一 Release 的 `SHA256SUMS`，按所选安装包名取摘要并校验下载文件；该 Release 已发布 `SHA256SUMS` 但取不到、找不到对应文件名或摘要对不上时拒绝安装并提示原因。下载校验通过后记录摘要，安装前再次复核；该 Release 本来就没有 `SHA256SUMS` 的旧版本仍按原体积与 FileVersion 校验。GitHub digest 校验保持不变。
+
 ## [1.5.4] - 2026-12-14
 
 ### 修复

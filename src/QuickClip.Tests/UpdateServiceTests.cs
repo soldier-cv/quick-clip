@@ -839,4 +839,55 @@ public class UpdateServiceTests
             if (File.Exists(temp)) File.Delete(temp);
         }
     }
+
+    private const string SumsSample =
+        "bd530883d74cfd7e6f8bca08fe99558b9ae2b43f1706063b037c761974c3ddba  QuickClip-Setup-win-x64.exe\n" +
+        "bd530883d74cfd7e6f8bca08fe99558b9ae2b43f1706063b037c761974c3ddba  QuickClip-net8-win-x64.exe\n" +
+        "86ceae863b919ecf648b16f6607b809665f6d4fb3d880361f8b2c92669a4465d *QuickClip-net10-win-x64.exe\n";
+
+    [Fact]
+    public void ParseSha256Sums_reads_selected_asset_only()
+    {
+        Assert.Equal(
+            "86ceae863b919ecf648b16f6607b809665f6d4fb3d880361f8b2c92669a4465d",
+            UpdateService.ParseSha256Sums(SumsSample, "QuickClip-net10-win-x64.exe"));
+        Assert.Equal(
+            "bd530883d74cfd7e6f8bca08fe99558b9ae2b43f1706063b037c761974c3ddba",
+            UpdateService.ParseSha256Sums(SumsSample.Replace("\n", "\r\n"), "quickclip-net8-win-x64.exe"));
+        Assert.Null(UpdateService.ParseSha256Sums(SumsSample, "QuickClip-net9-win-x64.exe"));
+        Assert.Null(UpdateService.ParseSha256Sums(SumsSample, null));
+        Assert.Null(UpdateService.ParseSha256Sums("<html>not found</html>", "QuickClip-net8-win-x64.exe"));
+        Assert.Null(UpdateService.ParseSha256Sums("zzzz  QuickClip-net8-win-x64.exe", "QuickClip-net8-win-x64.exe"));
+    }
+
+    [Fact]
+    public void LookupPublishedSha256_accepts_net8_alias_equivalent()
+    {
+        string aliasOnly = "bd530883d74cfd7e6f8bca08fe99558b9ae2b43f1706063b037c761974c3ddba  QuickClip-Setup-win-x64.exe\n";
+        Assert.Equal(
+            "bd530883d74cfd7e6f8bca08fe99558b9ae2b43f1706063b037c761974c3ddba",
+            UpdateService.LookupPublishedSha256(aliasOnly, "QuickClip-net8-win-x64.exe", 8));
+        Assert.Null(UpdateService.LookupPublishedSha256(aliasOnly, "QuickClip-net10-win-x64.exe", 10));
+    }
+
+    [Fact]
+    public void BuildChecksumsUrl_points_to_same_release_directory()
+    {
+        Assert.Equal(
+            "https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.4/SHA256SUMS",
+            UpdateService.BuildChecksumsUrl("https://gitee.com/huaxudong/quick-clip/releases/download/v1.5.4/QuickClip-net8-win-x64.exe"));
+        Assert.Equal(
+            "https://github.com/soldier-cv/quick-clip/releases/download/v1.5.4/SHA256SUMS",
+            UpdateService.BuildChecksumsUrl("https://github.com/soldier-cv/quick-clip/releases/download/v1.5.4/QuickClip-net10-win-x64.exe"));
+        Assert.Null(UpdateService.BuildChecksumsUrl("https://example.com/a/b.exe"));
+        Assert.Null(UpdateService.BuildChecksumsUrl(null));
+    }
+
+    [Fact]
+    public void ReleaseDeclaresChecksums_detects_published_sums()
+    {
+        Assert.True(UpdateService.ReleaseDeclaresChecksums(new[] { "QuickClip-net8-win-x64.exe", "SHA256SUMS" }));
+        Assert.False(UpdateService.ReleaseDeclaresChecksums(new[] { "QuickClip-net8-win-x64.exe" }));
+        Assert.False(UpdateService.ReleaseDeclaresChecksums(Array.Empty<string>()));
+}
 }

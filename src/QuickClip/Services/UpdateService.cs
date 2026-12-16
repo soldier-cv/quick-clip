@@ -691,7 +691,8 @@ public sealed class UpdateService : IDisposable
                         AssetSize = mergedSize,
                         Notes = mirrorAvailable.Release.Notes,
                         AssetNames = mirrorAvailable.Release.AssetNames,
-                        Sha256 = mergedSha
+                        Sha256 = mergedSha,
+                        AssetName = mirrorAvailable.Release.AssetName
                     });
                 }
             }
@@ -826,7 +827,8 @@ public sealed class UpdateService : IDisposable
                 Version = version,
                 TagName = tag,
                 DownloadUrl = BuildDirectDownloadUrl(tag, CurrentRuntimeMajor),
-                AssetSize = 0
+                AssetSize = 0,
+                AssetName = SetupAssetName(CurrentRuntimeMajor)
             };
             return FinishCheck(release, "页面");
         }
@@ -971,6 +973,44 @@ public sealed class UpdateService : IDisposable
                 DebugLog.Log(check.Message);
             }
 
+            // 附件没有 digest（Gitee 附件、GitHub 页面回退）时改读同一 Release 的 SHA256SUMS。
+            var (resolvedRelease, checksumReject, checksumAbsent) = await ResolveReleaseChecksumAsync(check.Release);
+            if (checksumReject != null)
+            {
+                if (existing != null)
+                {
+                    TryDeleteFile(existing.LocalPath);
+                    SetPending(null);
+                }
+
+                var rejected = new DownloadFailedInfo
+                {
+                    Version = check.Release.Version,
+                    TagName = check.Release.TagName,
+                    DownloadUrl = check.Release.DownloadUrl ?? BuildDirectDownloadUrl(check.Release.TagName, CurrentRuntimeMajor),
+                    ErrorMessage = $"发现新版本 {check.Release.TagName}，但{checksumReject}，已拒绝安装",
+                    FailedTimeUtc = DateTime.UtcNow
+                };
+                SetDownloadFailed(rejected);
+                PublishActivity(new UpdateActivity
+                {
+                    Phase = UpdatePhase.Failed,
+                    Message = rejected.ErrorMessage,
+                    TagName = check.Release.TagName
+                });
+                NotifyFailOnce(check.Release.TagName, rejected.ErrorMessage);
+                return UpdateCheckResult.Fail(rejected.ErrorMessage);
+            }
+
+            check = new UpdateCheckResult
+            {
+                Status = check.Status,
+                Release = resolvedRelease,
+                Pending = check.Pending,
+                Message = check.Message
+            };
+            _pendingChecksumAbsent = checksumAbsent;
+
             // 远端版本与已下载包一致：校验通过（含 SHA-256 与体积）才复用；远端更高：旧包作废，重新下载。
             if (existing != null)
             {
@@ -990,6 +1030,11 @@ public sealed class UpdateService : IDisposable
                         : PackageVersionAccepts(existing.LocalPath, existing.Version);
                     if (canReuse)
                     {
+                        if (sameVersion)
+                        {
+                            WriteChecksumSidecar(existing.LocalPath, check.Release.Sha256, checksumAbsent);
+                        }
+
                         DebugLog.Log($"复用已下载更新: {existing.TagName}");
                         SetDownloadFailed(null);
                         PublishActivity(new UpdateActivity
@@ -1222,6 +1267,15 @@ public sealed class UpdateService : IDisposable
             TryDeleteFile(pending.LocalPath);
             SetPending(null);
             message = $"下载的安装包版本不符（期望 {pending.TagName}），已丢弃，请重新检查更新";
+            return false;
+        }
+
+        string? checksumProblem = VerifyPendingBeforeInstall(pending);
+        if (checksumProblem != null)
+        {
+            TryDeleteFile(pending.LocalPath);
+            SetPending(null);
+            message = checksumProblem;
             return false;
         }
 
@@ -1482,6 +1536,21 @@ public sealed class UpdateService : IDisposable
     {
         try
         {
+            if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (File.Exists(SidecarPath(path)))
+                    {
+                        File.Delete(SidecarPath(path));
+                    }
+                }
+                catch
+                {
+                    // 摘要记录删不掉不影响安装包清理
+                }
+            }
+
             if (File.Exists(path))
             {
                 File.Delete(path);
@@ -1545,7 +1614,8 @@ public sealed class UpdateService : IDisposable
                 AssetSize = release.AssetSize,
                 Notes = release.Notes,
                 AssetNames = release.AssetNames,
-                Sha256 = release.Sha256
+                Sha256 = release.Sha256,
+                AssetName = release.AssetName
             };
             _lastDownloadFailureReason = null;
             string? local = await DownloadReleaseAsync(fallback, paths);
@@ -1643,6 +1713,21 @@ public sealed class UpdateService : IDisposable
             return null;
         }
 
+        bool checksumAbsent = _pendingChecksumAbsent;
+        if (string.IsNullOrWhiteSpace(release.Sha256))
+        {
+            var (resolved, reject, absent) = await ResolveReleaseChecksumAsync(release);
+            if (reject != null)
+            {
+                _lastDownloadFailureReason = reject;
+                DebugLog.Log($"拒绝下载 {release.TagName}：{reject}");
+                return null;
+            }
+
+            release = resolved;
+            checksumAbsent = absent;
+        }
+
         Directory.CreateDirectory(paths.UpdatesDir);
         // 落盘名带运行时：updates 目录由 net8/net10 共用，同名会互相覆盖、互相复用。
         string destName = LocalPackageFileName(CurrentRuntimeMajor, release.Version);
@@ -1653,6 +1738,7 @@ public sealed class UpdateService : IDisposable
             // 运行时标记、体积和包内版本都要对得上才算命中，避免把同名旧包/半截包当成新版本复用。
             if (IsReusablePackage(dest, release.Version, release.AssetSize, CurrentRuntimeMajor, release.Sha256))
             {
+                WriteChecksumSidecar(dest, release.Sha256, checksumAbsent);
                 DebugLog.Log($"复用已下载更新: {destName} ({existing} 字节)");
                 return dest;
             }
@@ -1769,6 +1855,7 @@ public sealed class UpdateService : IDisposable
             }
 
             File.Move(part, dest, overwrite: true);
+            WriteChecksumSidecar(dest, release.Sha256, checksumAbsent);
 
             CleanupOldUpdates(paths.UpdatesDir, dest);
             DebugLog.Log($"更新已下载: {destName}");
@@ -1802,6 +1889,7 @@ public sealed class UpdateService : IDisposable
                 if (!file.Equals(keep, StringComparison.OrdinalIgnoreCase))
                 {
                     File.Delete(file);
+                    TryDeleteFile(SidecarPath(file));
                 }
             }
         }
@@ -1827,7 +1915,8 @@ public sealed class UpdateService : IDisposable
                 .Where(a => !string.IsNullOrEmpty(a.Name))
                 .Select(a => a.Name!)
                 .ToArray() ?? Array.Empty<string>(),
-            Sha256 = ParseAssetSha256(asset?.Digest)
+            Sha256 = ParseAssetSha256(asset?.Digest),
+            AssetName = asset?.Name
         };
     }
 
@@ -2008,7 +2097,410 @@ public sealed class UpdateService : IDisposable
         return value.ToLowerInvariant();
     }
 
+
+    internal const string ChecksumsAssetName = "SHA256SUMS";
+    private const string ChecksumSidecarSuffix = ".sha256";
+    private const string ChecksumAbsentMarker = "absent";
+    private static readonly TimeSpan ChecksumFetchTimeout = TimeSpan.FromSeconds(8);
+    private const int MaxChecksumsBytes = 64 * 1024;
+
+    private enum RemoteTextState
+    {
+        Present,
+        Missing,
+        Unavailable
+    }
+
+    /// <summary>Release 附件列表里是否声明了 SHA256SUMS。</summary>
+    internal static bool ReleaseDeclaresChecksums(IReadOnlyList<string>? assetNames) =>
+        assetNames != null && assetNames.Any(n =>
+            string.Equals(n?.Trim(), ChecksumsAssetName, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>从 SHA256SUMS 文本中取指定附件名的 SHA-256；找不到或格式不对返回 null。</summary>
+    internal static string? ParseSha256Sums(string? text, string? assetName)
+    {
+        if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(assetName))
+        {
+            return null;
+        }
+
+        string want = assetName.Trim();
+        foreach (string raw in text.Split('\n'))
+        {
+            string line = raw.Trim().Trim('\uFEFF');
+            if (line.Length == 0 || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            int split = line.IndexOfAny(new[] { ' ', '\t' });
+            if (split <= 0)
+            {
+                continue;
+            }
+
+            string hash = line[..split];
+            string name = line[split..].Trim();
+            // sha256sum 二进制模式写作「hash *文件名」
+            if (name.StartsWith('*'))
+            {
+                name = name[1..].Trim();
+            }
+
+            int slash = Math.Max(name.LastIndexOf('/'), name.LastIndexOf('\\'));
+            if (slash >= 0)
+            {
+                name = name[(slash + 1)..];
+            }
+
+            if (!string.Equals(name, want, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            return ParseAssetSha256(hash);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 按所选附件名取摘要。net8 的兼容别名与 net8 安装包字节完全相同，
+    /// 所选名字缺失时允许用另一个名字的摘要。
+    /// </summary>
+    internal static string? LookupPublishedSha256(string? text, string? assetName, int runtimeMajor)
+    {
+        string? direct = ParseSha256Sums(text, assetName);
+        if (direct != null || runtimeMajor != 8 || string.IsNullOrWhiteSpace(assetName))
+        {
+            return direct;
+        }
+
+        if (string.Equals(assetName, LegacyNet8AssetName, StringComparison.OrdinalIgnoreCase))
+        {
+            return ParseSha256Sums(text, SetupAssetName(8));
+        }
+
+        if (string.Equals(assetName, SetupAssetName(8), StringComparison.OrdinalIgnoreCase))
+        {
+            return ParseSha256Sums(text, LegacyNet8AssetName);
+        }
+
+        return null;
+    }
+
+    /// <summary>同一 Release 目录下的 SHA256SUMS 地址（与安装包同一下载主机）。</summary>
+    internal static string? BuildChecksumsUrl(string? downloadUrl)
+    {
+        if (string.IsNullOrEmpty(downloadUrl) ||
+            !Uri.TryCreate(downloadUrl, UriKind.Absolute, out Uri? uri) ||
+            !IsTrustedDownloadUrl(downloadUrl))
+        {
+            return null;
+        }
+
+        string path = uri.AbsolutePath;
+        int slash = path.LastIndexOf('/');
+        if (slash < 0)
+        {
+            return null;
+        }
+
+        var builder = new UriBuilder(uri)
+        {
+            Path = path[..(slash + 1)] + ChecksumsAssetName,
+            Query = string.Empty,
+            Fragment = string.Empty
+        };
+        return builder.Uri.AbsoluteUri;
+    }
+
+    private static string GitHubChecksumsUrl(string tag) =>
+        $"https://github.com/{RepoOwner}/{RepoName}/releases/download/{Uri.EscapeDataString(tag)}/{ChecksumsAssetName}";
+
+    private static string GiteeChecksumsUrl(string tag) =>
+        $"https://gitee.com/{GiteeOwner}/{GiteeRepo}/releases/download/{Uri.EscapeDataString(tag)}/{ChecksumsAssetName}";
+
+    private static string? AssetNameFromUrl(string? url)
+    {
+        if (string.IsNullOrEmpty(url) || !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+        {
+            return null;
+        }
+
+        string name = Path.GetFileName(uri.AbsolutePath);
+        return string.IsNullOrEmpty(name) ? null : Uri.UnescapeDataString(name);
+    }
+
+    private static ReleaseInfo WithSha256(ReleaseInfo release, string sha) => new()
+    {
+        Version = release.Version,
+        TagName = release.TagName,
+        DownloadUrl = release.DownloadUrl,
+        AssetSize = release.AssetSize,
+        Notes = release.Notes,
+        AssetNames = release.AssetNames,
+        Sha256 = sha,
+        AssetName = release.AssetName
+    };
+
+    private static (RemoteTextState State, string? Text) ClassifyChecksumsResponse(int code, string? text)
+    {
+        if (code is 404 or 410)
+        {
+            return (RemoteTextState.Missing, null);
+        }
+
+        if (code is < 200 or >= 300 || text == null)
+        {
+            return (RemoteTextState.Unavailable, null);
+        }
+
+        // 被重定向到登录页/错误页时不是摘要文件：当作这次取不到，而不是「没有摘要」。
+        if (text.Length > MaxChecksumsBytes || text.Contains("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            return (RemoteTextState.Unavailable, null);
+        }
+
+        return (RemoteTextState.Present, text);
+    }
+
+    private async Task<(RemoteTextState State, string? Text)> FetchChecksumsAsync(string url)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            ApplyGitHubHeaders(request, api: false);
+            using var cts = new CancellationTokenSource(ChecksumFetchTimeout);
+            using var response = await _http.SendAsync(request, cts.Token);
+            string? text = response.IsSuccessStatusCode
+                ? await response.Content.ReadAsStringAsync(cts.Token)
+                : null;
+            var result = ClassifyChecksumsResponse((int)response.StatusCode, text);
+            DebugLog.Log($"读取 {url}: HTTP {(int)response.StatusCode} → {result.State}");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            DebugLog.LogException($"读取 SHA256SUMS 失败: {url}", ex);
+            return (RemoteTextState.Unavailable, null);
+        }
+    }
+
+    private (RemoteTextState State, string? Text) FetchChecksumsSync(string url)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            ApplyGitHubHeaders(request, api: false);
+            using var cts = new CancellationTokenSource(ChecksumFetchTimeout);
+            using var response = _http.Send(request, cts.Token);
+            string? text = response.IsSuccessStatusCode
+                ? response.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult()
+                : null;
+            return ClassifyChecksumsResponse((int)response.StatusCode, text);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.LogException($"读取 SHA256SUMS 失败: {url}", ex);
+            return (RemoteTextState.Unavailable, null);
+        }
+    }
+
+    private static List<string> ChecksumsCandidates(string? downloadUrl, string tag)
+    {
+        var urls = new List<string>();
+        void Add(string? u)
+        {
+            if (!string.IsNullOrEmpty(u) && IsTrustedDownloadUrl(u) &&
+                !urls.Contains(u, StringComparer.OrdinalIgnoreCase))
+            {
+                urls.Add(u);
+            }
+        }
+
+        Add(BuildChecksumsUrl(downloadUrl));
+        if (!string.IsNullOrWhiteSpace(tag))
+        {
+            // 镜像漏同步摘要文件时，再到另一侧取同一 tag 的 SHA256SUMS。
+            Add(GiteeChecksumsUrl(tag));
+            Add(GitHubChecksumsUrl(tag));
+        }
+
+        return urls;
+    }
+
+    /// <summary>
+    /// 附件 digest 缺失时补齐摘要：读取同一 Release 的 SHA256SUMS 并按所选附件名取值。
+    /// RejectReason 非空表示发布已声明摘要却取不到或找不到对应文件，调用方必须拒绝。
+    /// Absent 表示该 Release 本来就没有 SHA256SUMS，保留体积与 FileVersion 校验。
+    /// </summary>
+    private async Task<(ReleaseInfo Release, string? RejectReason, bool Absent)> ResolveReleaseChecksumAsync(
+        ReleaseInfo release)
+    {
+        if (!string.IsNullOrWhiteSpace(release.Sha256))
+        {
+            return (release, null, false);
+        }
+
+        bool known = release.AssetNames.Count > 0;
+        bool listed = ReleaseDeclaresChecksums(release.AssetNames);
+        string assetName = release.AssetName
+            ?? AssetNameFromUrl(release.DownloadUrl)
+            ?? SetupAssetName(CurrentRuntimeMajor);
+
+        bool sawMissing = false;
+        bool sawUnavailable = false;
+        foreach (string url in ChecksumsCandidates(release.DownloadUrl, release.TagName))
+        {
+            var (state, text) = await FetchChecksumsAsync(url);
+            if (state == RemoteTextState.Present)
+            {
+                string? hash = LookupPublishedSha256(text, assetName, CurrentRuntimeMajor);
+                if (hash == null)
+                {
+                    DebugLog.Log($"SHA256SUMS 中没有 {assetName} 的有效摘要，拒绝安装 {release.TagName}");
+                    return (release, "发布的 SHA256SUMS 中没有对应安装包的摘要", false);
+                }
+
+                DebugLog.Log($"附件无 digest，改用 SHA256SUMS 校验 {release.TagName} / {assetName}");
+                return (WithSha256(release, hash), null, false);
+            }
+
+            if (state == RemoteTextState.Missing)
+            {
+                sawMissing = true;
+            }
+            else
+            {
+                sawUnavailable = true;
+            }
+        }
+
+        if (listed)
+        {
+            DebugLog.Log($"Release 声明了 SHA256SUMS 但取不到（missing={sawMissing} unavailable={sawUnavailable}），拒绝 {release.TagName}");
+            return (release, "发布已提供 SHA256SUMS，但无法取得摘要", false);
+        }
+
+        if (known)
+        {
+            // 附件列表已知且没有 SHA256SUMS：旧 Release，保留原校验。
+            return (release, null, true);
+        }
+
+        if (sawMissing)
+        {
+            // 至少一侧明确 404/410：该 Release 本来就没有 SHA256SUMS（旧 Release），保留原校验。
+            return (release, null, true);
+        }
+
+        // 附件列表未知（页面回退），两侧摘要文件都没能确认存在与否：无法证明未声明，拒绝。
+        DebugLog.Log($"无法确认 {release.TagName} 是否发布了 SHA256SUMS，拒绝安装");
+        return (release, "无法确认发布摘要，请稍后重试", false);
+    }
+
+    private static string SidecarPath(string packagePath) => packagePath + ChecksumSidecarSuffix;
+
+    private static void WriteChecksumSidecar(string packagePath, string? sha256, bool absent)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(sha256))
+            {
+                File.WriteAllText(SidecarPath(packagePath), sha256.Trim().ToLowerInvariant());
+            }
+            else if (absent)
+            {
+                File.WriteAllText(SidecarPath(packagePath), ChecksumAbsentMarker);
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.LogException("写入安装包摘要记录失败", ex);
+        }
+    }
+
+    private static string? ReadChecksumSidecar(string packagePath)
+    {
+        try
+        {
+            string path = SidecarPath(packagePath);
+            return File.Exists(path) ? File.ReadAllText(path).Trim() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 安装前复核已下载包。返回 null 表示可以安装，否则为拒绝原因。
+    /// 优先用下载时记录的摘要；没有记录（旧版本下载的包）时再取该 tag 的 SHA256SUMS。
+    /// </summary>
+    private string? VerifyPendingBeforeInstall(PendingUpdate pending)
+    {
+        string? sidecar = ReadChecksumSidecar(pending.LocalPath);
+        if (string.Equals(sidecar, ChecksumAbsentMarker, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        string? expected = ParseAssetSha256(sidecar);
+        if (expected != null)
+        {
+            if (MatchesSha256(pending.LocalPath, expected))
+            {
+                return null;
+            }
+
+            DebugLog.Log($"安装前摘要校验失败: {pending.LocalPath}");
+            return "安装包校验失败，已丢弃，请重新检查更新";
+        }
+
+        bool sawMissing = false;
+        foreach (string url in ChecksumsCandidates(null, pending.TagName))
+        {
+            var (state, text) = FetchChecksumsSync(url);
+            if (state == RemoteTextState.Present)
+            {
+                string assetName = SetupAssetName(pending.RuntimeMajor);
+                string? hash = LookupPublishedSha256(text, assetName, pending.RuntimeMajor);
+                if (hash == null)
+                {
+                    return "发布的 SHA256SUMS 中没有对应安装包的摘要，已拒绝安装";
+                }
+
+                if (!MatchesSha256(pending.LocalPath, hash))
+                {
+                    return "安装包校验失败，已丢弃，请重新检查更新";
+                }
+
+                WriteChecksumSidecar(pending.LocalPath, hash, absent: false);
+                return null;
+            }
+
+            if (state == RemoteTextState.Missing)
+            {
+                sawMissing = true;
+            }
+        }
+
+        if (sawMissing)
+        {
+            // 至少一侧明确没有 SHA256SUMS：旧 Release，保留原校验。
+            return null;
+        }
+
+        // 没有下载记录，摘要文件也取不到：无法排除该 Release 声明过摘要，拒绝安装。
+        DebugLog.Log($"安装前无法取得 {pending.TagName} 的 SHA256SUMS（missing={sawMissing}），拒绝安装");
+        return "无法取得发布摘要，已拒绝安装，请联网后重新检查更新";
+    }
+
     private string? _lastDownloadFailureReason;
+
+    /// <summary>最近一次解析出「该 Release 本来就没有 SHA256SUMS」，用于记录安装前复核依据。</summary>
+    private bool _pendingChecksumAbsent;
 
     internal static bool MatchesSha256(string path, string? expectedSha256) =>
         MatchesSha256(path, expectedSha256, out _);
@@ -2139,8 +2631,11 @@ public sealed class ReleaseInfo
     /// <summary>该 Release 实际发布的附件名，用于「没有当前运行时的包」时给出明确提示。</summary>
     public IReadOnlyList<string> AssetNames { get; init; } = Array.Empty<string>();
 
-    /// <summary>发布摘要（来自 GitHub asset digest；缺省时退回体积与 FileVersion 校验）。</summary>
+    /// <summary>发布摘要（来自 GitHub asset digest；缺省时改读同一 Release 的 SHA256SUMS）。</summary>
     public string? Sha256 { get; init; }
+
+    /// <summary>本次选中的发布附件名，用于在 SHA256SUMS 中查找对应摘要。</summary>
+    public string? AssetName { get; init; }
 }
 
 internal sealed class GitHubReleaseDto

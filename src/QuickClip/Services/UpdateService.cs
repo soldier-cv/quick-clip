@@ -2389,9 +2389,10 @@ public sealed class UpdateService : IDisposable
             return (release, null, true);
         }
 
-        if (sawMissing)
+        if (sawMissing && !sawUnavailable)
         {
-            // 至少一侧明确 404/410：该 Release 本来就没有 SHA256SUMS（旧 Release），保留原校验。
+            // 附件列表未知时，只有每一侧都明确 404/410，才能认定该 Release 本来就没有 SHA256SUMS。
+            // 一侧 404、另一侧请求失败时，失败的那一侧仍可能有摘要文件，不能当成旧版本放行。
             return (release, null, true);
         }
 
@@ -2459,6 +2460,7 @@ public sealed class UpdateService : IDisposable
         }
 
         bool sawMissing = false;
+        bool sawUnavailable = false;
         foreach (string url in ChecksumsCandidates(null, pending.TagName))
         {
             var (state, text) = FetchChecksumsSync(url);
@@ -2484,11 +2486,16 @@ public sealed class UpdateService : IDisposable
             {
                 sawMissing = true;
             }
+            else
+            {
+                sawUnavailable = true;
+            }
         }
 
-        if (sawMissing)
+        if (sawMissing && !sawUnavailable)
         {
-            // 至少一侧明确没有 SHA256SUMS：旧 Release，保留原校验。
+            // 只有每一侧都明确没有 SHA256SUMS，才当作旧 Release 保留原校验。
+            // 一侧 404、另一侧请求失败时，失败的那一侧仍可能有摘要文件，拒绝安装。
             return null;
         }
 

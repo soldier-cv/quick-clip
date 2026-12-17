@@ -80,7 +80,7 @@ public partial class StackHudWindow : Window
     {
         _currentSize = size;
         Height = 76;
-        HudHeaderIcon.FontSize = 15;
+        HudHeaderIcon.Size = 15;
         HudTitleText.FontSize = 13;
         CountBadge.FontSize = 11;
 

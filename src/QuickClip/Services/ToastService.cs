@@ -1,8 +1,8 @@
 using System.Windows;
 using Application = System.Windows.Application;
+using QuickClip.Controls;
 using QuickClip.Models;
 using QuickClip.Views;
-using Wpf.Ui.Controls;
 
 namespace QuickClip.Services;
 
@@ -35,14 +35,14 @@ public sealed class ToastService
     /// </summary>
     /// <param name="title">提示标题或单行主要内容。</param>
     /// <param name="message">可选的补充描述。</param>
-    /// <param name="symbol">图标，默认为 Info24。</param>
+    /// <param name="icon">图标，默认为 Info。</param>
     /// <param name="durationSeconds">停留秒数，默认 1.8 秒。</param>
     /// <param name="size">指定尺寸，未指定时采用当前设置。</param>
     /// <param name="onClick">点击提示要执行的动作（如「立即更新」）；为 null 时点击仅关闭提示。</param>
     public void Show(
         string title,
         string? message = null,
-        SymbolRegular symbol = SymbolRegular.Info24,
+        AppIconKind icon = AppIconKind.Info,
         double durationSeconds = 1.8,
         ToastSize? size = null,
         Action? onClick = null)
@@ -56,7 +56,7 @@ public sealed class ToastService
                 {
                     try
                     {
-                        _currentToast.UpdateContent(title, message, symbol, durationSeconds, actualSize, onClick);
+                        _currentToast.UpdateContent(title, message, icon, durationSeconds, actualSize, onClick);
                         return;
                     }
                     catch
@@ -80,7 +80,7 @@ public sealed class ToastService
                 };
 
                 toast.Show();
-                toast.UpdateContent(title, message, symbol, durationSeconds, actualSize, onClick);
+                toast.UpdateContent(title, message, icon, durationSeconds, actualSize, onClick);
             }
         });
     }

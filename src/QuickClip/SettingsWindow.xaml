@@ -6,6 +6,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+        xmlns:controls="clr-namespace:QuickClip.Controls"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         Title="QuickClip 设置"
         Width="720"
@@ -144,31 +145,31 @@
                          ItemContainerStyle="{StaticResource SettingsNavListBoxItemStyle}">
                     <ListBoxItem Tag="Appearance" IsSelected="True">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:SymbolIcon Symbol="Color24" FontSize="16" />
+                            <controls:AppIcon Kind="Palette" Size="16" />
                             <TextBlock Text="外观" Margin="10,0,0,0" FontSize="13" />
                         </StackPanel>
                     </ListBoxItem>
                     <ListBoxItem Tag="Hotkeys">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:SymbolIcon Symbol="Keyboard24" FontSize="16" />
+                            <controls:AppIcon Kind="Keyboard" Size="16" />
                             <TextBlock Text="快捷键" Margin="10,0,0,0" FontSize="13" />
                         </StackPanel>
                     </ListBoxItem>
                     <ListBoxItem Tag="General">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:SymbolIcon Symbol="Settings24" FontSize="16" />
+                            <controls:AppIcon Kind="Sliders" Size="16" />
                             <TextBlock Text="常规" Margin="10,0,0,0" FontSize="13" />
                         </StackPanel>
                     </ListBoxItem>
                     <ListBoxItem Tag="SmartServices">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:SymbolIcon Symbol="Sparkle24" FontSize="16" />
+                            <controls:AppIcon Kind="Sparkles" Size="16" />
                             <TextBlock Text="智能服务" Margin="10,0,0,0" FontSize="13" />
                         </StackPanel>
                     </ListBoxItem>
                     <ListBoxItem Tag="About">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <ui:SymbolIcon Symbol="Info24" FontSize="16" />
+                            <controls:AppIcon Kind="Info" Size="16" />
                             <TextBlock Text="关于" Margin="10,0,0,0" FontSize="13" />
                         </StackPanel>
                     </ListBoxItem>
@@ -1116,7 +1117,7 @@
                                                    Appearance="Secondary"
                                                    ToolTip="拉取该配置下的模型"
                                                    Click="OnOcrFetchModelsClicked">
-                                            <ui:SymbolIcon Symbol="ArrowDownload24" FontSize="16" />
+                                            <controls:AppIcon Kind="Download" Size="15" />
                                         </ui:Button>
                                     </Grid>
                                     <Grid Margin="0,10,0,0">
@@ -1184,13 +1185,13 @@
                                         <ComboBoxItem Content="Google 翻译" />
                                         <ComboBoxItem Content="AI 模型翻译" />
                                     </ComboBox>
-                                    <ui:SymbolIcon x:Name="TranslationTipIcon"
-                                                   Grid.Column="2"
-                                                   Symbol="Info24"
-                                                   FontSize="16"
-                                                   Margin="8,0,0,0"
-                                                   Foreground="{DynamicResource Theme.TextMuted}"
-                                                   VerticalAlignment="Center" />
+                                    <controls:AppIcon x:Name="TranslationTipIcon"
+                                                      Grid.Column="2"
+                                                      Kind="Info"
+                                                      Size="15"
+                                                      Margin="8,0,0,0"
+                                                      Foreground="{DynamicResource Theme.TextMuted}"
+                                                      VerticalAlignment="Center" />
                                 </Grid>
                                 <TextBlock x:Name="TranslationEngineHint"
                                            Margin="0,8,0,0"
@@ -1242,7 +1243,7 @@
                                                    Appearance="Secondary"
                                                    ToolTip="拉取该配置下的模型"
                                                    Click="OnTranslationFetchModelsClicked">
-                                            <ui:SymbolIcon Symbol="ArrowDownload24" FontSize="16" />
+                                            <controls:AppIcon Kind="Download" Size="15" />
                                         </ui:Button>
                                     </Grid>
                                     <Grid Margin="0,10,0,0">

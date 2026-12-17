@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using QuickClip.Controls;
 using QuickClip.Models;
 using QuickClip.Native;
 using QuickClip.Services;
@@ -1169,7 +1170,7 @@ public partial class MainWindow : FluentWindow
 
         ApplyHoverPreviewTheme();
         PreviewPopup.DataContext = vm;
-        PreviewTypeIcon.ClearValue(Wpf.Ui.Controls.SymbolIcon.SymbolProperty);
+        PreviewTypeIcon.ClearValue(AppIcon.KindProperty);
         SetPreviewContentMode(showQr: false);
         PreviewPopup.PlacementTarget = this;
         PreviewPopup.Placement = System.Windows.Controls.Primitives.PlacementMode.Relative;
@@ -1832,7 +1833,7 @@ public partial class MainWindow : FluentWindow
 
             PreviewQrImage.Source = bmp;
             SetQrCaption(null);
-            PreviewTypeIcon.Symbol = Wpf.Ui.Controls.SymbolRegular.QrCode24;
+            PreviewTypeIcon.Kind = AppIconKind.QrCode;
             RepositionPreview();
             _ = Dispatcher.BeginInvoke(RepositionPreview, DispatcherPriority.Loaded);
         }
@@ -1857,7 +1858,7 @@ public partial class MainWindow : FluentWindow
         {
             ApplyHoverPreviewTheme();
             SetPreviewContentMode(showQr: false);
-            PreviewTypeIcon.ClearValue(Wpf.Ui.Controls.SymbolIcon.SymbolProperty);
+            PreviewTypeIcon.ClearValue(AppIcon.KindProperty);
             RepositionPreview();
             return;
         }
@@ -1916,7 +1917,7 @@ public partial class MainWindow : FluentWindow
             try
             {
                 System.Windows.Clipboard.SetText(text);
-                _services.Toast.Show("已复制二维码文本", text, Wpf.Ui.Controls.SymbolRegular.Copy24);
+                _services.Toast.Show("已复制二维码文本", text, AppIconKind.Copy);
                 _viewModel.StatusText = "已复制二维码文本";
             }
             catch (Exception ex)
@@ -2972,7 +2973,7 @@ public partial class MainWindow : FluentWindow
 
                 string finalText = Models.SnippetItem.ResolveText(rawText, currentClip);
                 System.Windows.Clipboard.SetText(finalText);
-                _services.Toast.Show("已复制到剪贴板", "已复制微调后的短语内容", Wpf.Ui.Controls.SymbolRegular.Copy24);
+                _services.Toast.Show("已复制到剪贴板", "已复制微调后的短语内容", AppIconKind.Copy);
                 _viewModel.StatusText = "已复制微调后的短语内容";
             }
             catch (Exception ex)
@@ -2989,13 +2990,13 @@ public partial class MainWindow : FluentWindow
                 snip.Content = rawText;
                 await _viewModel.UpdateSnippetAsync(snip);
                 string title = string.IsNullOrWhiteSpace(snip.Title) ? "常用短语" : snip.Title;
-                _services.Toast.Show("短语已更新", $"已成功保存短语「{title}」", Wpf.Ui.Controls.SymbolRegular.Save24);
+                _services.Toast.Show("短语已更新", $"已成功保存短语「{title}」", AppIconKind.Save);
                 _viewModel.StatusText = $"已保存短语「{title}」";
             }
             catch (Exception ex)
             {
                 DebugLog.LogException("保存微调短语失败", ex);
-                _services.Toast.Show("保存失败", ex.Message, Wpf.Ui.Controls.SymbolRegular.ErrorCircle24);
+                _services.Toast.Show("保存失败", ex.Message, AppIconKind.AlertCircle);
             }
         };
 

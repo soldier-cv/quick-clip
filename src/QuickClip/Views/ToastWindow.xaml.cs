@@ -1,9 +1,9 @@
 using System.Windows;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
+using QuickClip.Controls;
 using QuickClip.Models;
 using QuickClip.Services;
-using Wpf.Ui.Controls;
 using MouseButtonEventArgs = System.Windows.Input.MouseButtonEventArgs;
 using MouseEventArgs = System.Windows.Input.MouseEventArgs;
 
@@ -45,7 +45,7 @@ public partial class ToastWindow : Window
                 RootCard.Padding = new Thickness(14, 10, 14, 10);
                 TitleText.FontSize = 12.5;
                 MessageText.FontSize = 11.5;
-                IconElement.FontSize = 18;
+                IconElement.Size = 18;
                 IconElement.Margin = new Thickness(0, 0, 10, 0);
                 break;
             case ToastSize.Large:
@@ -53,7 +53,7 @@ public partial class ToastWindow : Window
                 RootCard.Padding = new Thickness(18, 14, 18, 14);
                 TitleText.FontSize = 14.5;
                 MessageText.FontSize = 13;
-                IconElement.FontSize = 22;
+                IconElement.Size = 22;
                 IconElement.Margin = new Thickness(0, 0, 14, 0);
                 break;
             default: // Medium（与主列表 460px 完全同宽）
@@ -61,7 +61,7 @@ public partial class ToastWindow : Window
                 RootCard.Padding = new Thickness(16, 12, 16, 12);
                 TitleText.FontSize = 13.5;
                 MessageText.FontSize = 12;
-                IconElement.FontSize = 20;
+                IconElement.Size = 20;
                 IconElement.Margin = new Thickness(0, 0, 12, 0);
                 break;
         }
@@ -73,7 +73,7 @@ public partial class ToastWindow : Window
     public void UpdateContent(
         string title,
         string? message,
-        SymbolRegular symbol,
+        AppIconKind icon,
         double durationSeconds = 1.8,
         ToastSize? size = null,
         Action? onClick = null)
@@ -97,7 +97,7 @@ public partial class ToastWindow : Window
             MessageText.Visibility = Visibility.Collapsed;
         }
 
-        IconElement.Symbol = symbol;
+        IconElement.Kind = icon;
         _remainingSeconds = Math.Max(0.8, durationSeconds);
 
         _hideTimer.Stop();

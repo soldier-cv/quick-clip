@@ -3,9 +3,9 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media.Imaging;
+using QuickClip.Controls;
 using QuickClip.Models;
 using QuickClip.Services;
-using Wpf.Ui.Controls;
 
 namespace QuickClip.ViewModels;
 
@@ -47,8 +47,8 @@ public sealed class ClipboardItemViewModel : INotifyPropertyChanged
     /// <summary>文本/链接可生成二维码；已识别二维码的图片可解析复制文本。</summary>
     public bool ShowQrAction => IsText || HasQr;
 
-    public SymbolRegular QrActionIcon =>
-        IsImage && HasQr ? SymbolRegular.ScanQrCode24 : SymbolRegular.QrCode24;
+    public AppIconKind QrActionIcon =>
+        IsImage && HasQr ? AppIconKind.ScanQrCode : AppIconKind.QrCode;
 
     public string QrActionToolTip =>
         IsImage && HasQr ? "复制二维码文本" : "悬停预览二维码 · 点击放大";
@@ -125,8 +125,8 @@ public sealed class ClipboardItemViewModel : INotifyPropertyChanged
     public bool HasSavedCopy => IsImage && !string.IsNullOrEmpty(Item.SavedPath);
 
     /// <summary>保存按钮图标：未保存为下载，已保存为在文件夹中定位。</summary>
-    public SymbolRegular SaveActionIcon =>
-        HasSavedCopy ? SymbolRegular.FolderOpen24 : SymbolRegular.ArrowDownload24;
+    public AppIconKind SaveActionIcon =>
+        HasSavedCopy ? AppIconKind.FolderOpen : AppIconKind.Download;
 
     public string SaveActionToolTip => HasSavedCopy ? "在文件夹中定位" : "保存到本地";
 
@@ -261,12 +261,12 @@ public sealed class ClipboardItemViewModel : INotifyPropertyChanged
         }
     }
 
-    public SymbolRegular TypeIcon => Item.ContentType switch
+    public AppIconKind TypeIcon => Item.ContentType switch
     {
-        ClipboardContentType.Link => SymbolRegular.Link24,
-        ClipboardContentType.Image => SymbolRegular.Image24,
-        ClipboardContentType.File => SymbolRegular.Folder24,
-        _ => SymbolRegular.Document24
+        ClipboardContentType.Link => AppIconKind.Link,
+        ClipboardContentType.Image => AppIconKind.Image,
+        ClipboardContentType.File => AppIconKind.Folder,
+        _ => AppIconKind.Text
     };
 
     private volatile bool _thumbnailLoading;

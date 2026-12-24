@@ -6,11 +6,15 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
-  <a href="https://dotnet.microsoft.com/download/dotnet/8.0"><img src="https://img.shields.io/badge/.NET-8.0%20%7C%2010.0-512BD4.svg" alt=".NET 8 / 10"></a>
   <a href="docs/SPECIFICATION.md#五-系统兼容性渲染降级与运行环境"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6.svg" alt="Windows 10 | 11"></a>
-  <a href="https://github.com/soldier-cv/quick-clip/stargazers"><img src="https://img.shields.io/github/stars/soldier-cv/quick-clip?style=flat&labelColor=100F0F&label=stars" alt="GitHub Stars"></a>
   <a href="https://github.com/soldier-cv/quick-clip/releases/latest"><img src="https://img.shields.io/github/v/release/soldier-cv/quick-clip?style=flat&labelColor=100F0F&label=release" alt="Latest Release"></a>
-  <a href="https://gitee.com/huaxudong/quick-clip"><img src="https://gitee.com/huaxudong/quick-clip/badge/star.svg" alt="Gitee"></a>
+  <a href="https://github.com/soldier-cv/quick-clip/stargazers"><img src="https://img.shields.io/github/stars/soldier-cv/quick-clip?style=flat&labelColor=100F0F&label=stars" alt="GitHub Stars"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/soldier-cv/quick-clip/releases/latest"><strong>⬇️ 下载最新版（GitHub Releases）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://gitee.com/huaxudong/quick-clip/releases"><strong>⬇️ Gitee 下载（国内）</strong></a>
 </p>
 
 <p align="center">
@@ -19,7 +23,18 @@
 
 ---
 
-## 为什么做
+## 核心特性
+
+- **原键接管**：还是按 `Win + V`，打开的是可搜索、可置顶、可写备注的完整历史。
+- **快速找回**：记得复制过却想不起原句，打几个字就行，中文支持拼音首字母。
+- **原样贴回**：富文本保留排版，`Shift + Enter` 只贴文字，图片和文字都能直接拖进目标窗口。
+- **批量与常用**：收集栈按顺序连续粘贴多条；常用短语保存回复模板，支持 `{date}` 这类占位符。
+- **图片与文字识别**：截图二维码直接解码、文字生成二维码给手机扫、截图识字和翻译。
+- **只留在本机**：不上传、不要账号；退出或卸载后还原 Windows 原来的剪贴板设置。
+
+---
+
+## 是什么
 
 Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够用：记不住几条，也搜不了。QuickClip 换成它的位置，这个键还是原来的键。
 
@@ -27,7 +42,21 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 
 退出或卸载之后，Windows 原来的剪贴板设置会还原。
 
-## 安装与部署
+适用：经常在多个窗口之间复制粘贴、需要回头找之前复制过的内容的 Windows 用户。
+不做：跨设备同步、云端备份和账号体系；手机内容要过来，借助输入法同步到电脑剪贴板后由 QuickClip 记录。
+
+---
+
+## 快速开始
+
+**大多数人直接下载 `QuickClip-net8-win-x64.exe`**：在 [GitHub Releases](https://github.com/soldier-cv/quick-clip/releases/latest) 或 [Gitee 发行版](https://gitee.com/huaxudong/quick-clip/releases) 下载后双击安装即可。它需要 .NET 8 桌面运行时，没装也没关系，安装包会提示并打开官方下载页。
+
+已经装了 .NET 10 桌面运行时的 Windows 11 用户，也可以选 `QuickClip-net10-win-x64.exe`。
+
+装好后照常复制。要贴以前的内容时，按 `Win + V`，选中后按 `Enter`，或者双击。面板能弹出来，就说明安装成功。
+
+<details>
+<summary>三个安装包有什么区别？旧版本自动更新会拿到哪个？</summary>
 
 同一个版本会同时发三个安装包，功能完全一致，只是要求的 .NET 桌面运行时不同，按你机器上已有的运行时选一个：
 
@@ -43,12 +72,23 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 - Windows 10 家庭版/专业版不在 .NET 10 的官方支持列表里：net10 安装包在 Win10 上会弹一次确认提示，建议这类机器留在 net8 版本。
 - 客户端只会下载与自身运行时匹配的那个包，不会跨运行时安装。
 
-下载页：
+</details>
 
-- [Gitee](https://gitee.com/huaxudong/quick-clip/releases)（国内）
-- [GitHub](https://github.com/soldier-cv/quick-clip/releases)
+---
 
-装好后照常复制。要贴以前的内容时，按 `Win + V`，选中后按 `Enter`，或者双击。
+## 部署与升级
+
+- 安装：按上面「快速开始」下载安装包，按向导完成即可，无需额外配置。
+- 升级：在托盘图标右键菜单点「检查更新…」，或在「设置 → 关于」中检查；发现新版本会自动下载并升级。也可以直接下载新版安装包覆盖安装，历史记录保留在 `%LOCALAPPDATA%\QuickClip\`。
+- 卸载：通过系统「应用和功能」卸载，卸载程序会还原 Windows 自带剪贴板设置。
+
+---
+
+## 配置
+
+日常选项都在应用内「设置」里调整，包括接管系统剪贴板、面板出现位置、快捷键、识字与翻译使用的模型接口等，不需要手动改配置文件。
+
+---
 
 ## 日常使用
 
@@ -59,8 +99,6 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 - **备注。** 同样一段配置复制了三次，过后分不清哪次是哪次。右键写一句「测试环境」。下次搜这句就能找到。备注只给你自己看，贴出去的还是原来的内容。
 - **置顶。** 一个地址这周要反复贴。钉住之后它一直在最上面，不会被后面的复制挤走。顺序不对就上移、下移一位。
 - **先别记。** 要复制密码了。先在托盘里暂停，贴完再打开，这条就不会留在历史里。
-
-其余按键见下面的表。除了 `Win + V` 和数字键，都可以在设置里改。
 
 ## 还可以
 
@@ -75,10 +113,6 @@ Windows 自带的剪贴板历史用 `Win + V` 就够顺手，但我平时不够�
 ---
 
 ## 界面
-
-<p align="center">
-  <img src="docs/assets/preview.png" width="720" alt="主面板：剪贴历史，悬停一条链接时旁边是它的二维码">
-</p>
 
 <p align="center">
   <img src="docs/assets/history.png" width="420" alt="更长的历史列表，文本和文件混在一起">
@@ -144,7 +178,26 @@ QuickClip 自己不同步，也不上传。微信输入法、搜狗输入法这�
 
 ---
 
-## 🛠️ 从源码构建
+## 已知限制
+
+- 仅支持 Windows 10 / 11，没有 macOS、Linux 版本，也不做手机端或跨设备同步。
+- 静默安装（`/SILENT`）在缺少对应 .NET 桌面运行时时会直接失败，自动更新只在运行时就绪的机器上进行。
+- Windows 10 家庭版/专业版不在 .NET 10 官方支持列表内，建议这类机器使用 net8 安装包。
+- 目标窗口以管理员权限运行时，需要 QuickClip 也以管理员权限运行，否则快捷键可能被系统拦截。
+- 识字和翻译的效果取决于系统组件或你自己配置的模型接口。
+
+---
+
+## 📚 文档与开发
+
+| 文档 | 内容 |
+| :-- | :-- |
+| [docs/SPECIFICATION.md](docs/SPECIFICATION.md) | 产品定位、功能全景矩阵、核心架构与系统兼容性基线 |
+| [AGENTS.md](AGENTS.md) | Agent 规范、开发准则与命令速查 |
+| [CHANGELOG.md](CHANGELOG.md) | 逐版本更新记录与修复明细 |
+| [docs/preview.html](docs/preview.html) | 界面结构与配色预览页 |
+
+### 从源码构建
 
 开发运行环境需安装 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（编 net10 包再加装 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)）及 Windows 10 (1809+) / Windows 11。
 
@@ -171,23 +224,12 @@ dotnet test QuickClip.sln -p:QuickClipTfm=net10.0-windows10.0.19041.0
 安装包使用 Inno Setup 编译 `setup/QuickClip.iss`，运行时主版本与待打包目录通过环境变量传入：
 
 ```powershell
-$env:QUICKCLIP_VERSION = '1.5.1'
+$env:QUICKCLIP_VERSION = '<version>'   # 要打包的版本号
 $env:QUICKCLIP_RUNTIME_MAJOR = '8'                      # 或 10
 $env:QUICKCLIP_PUBLISH_DIR = (Resolve-Path publish/fdd).Path
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' setup\QuickClip.iss
 # 产出 publish/setup/QuickClip-net8-win-x64.exe
 ```
-
----
-
-## 📚 文档导航
-
-| 文档 | 内容 |
-| :-- | :-- |
-| [docs/SPECIFICATION.md](docs/SPECIFICATION.md) | 产品定位、功能全景矩阵、核心架构与系统兼容性基线 |
-| [AGENTS.md](AGENTS.md) | Agent 规范、开发准则与命令速查 |
-| [CHANGELOG.md](CHANGELOG.md) | 逐版本更新记录与修复明细 |
-| [docs/preview.html](docs/preview.html) | 界面结构与配色预览页 |
 
 ---
 

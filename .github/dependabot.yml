@@ -1,0 +1,32 @@
+# Dependabot 依赖定期升级配置
+# - 每周一 09:00（Asia/Shanghai）检查一次
+# - 每个生态最多同时保留 5 个升级 PR
+# - minor / patch 升级合并为一个 PR，降低噪音；major 升级单独提 PR，便于逐个评估兼容性
+version: 2
+updates:
+  - package-ecosystem: "nuget"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"

@@ -40,7 +40,7 @@
       传递依赖 SQLitePCLRaw.lib.e_sqlite3 2.1.11 带高危漏洞（GHSA-2m69-gcr7-jv3q / CVE-2025-6965），
       Microsoft.Data.Sqlite 尚未前移下限，这里显式钉到已修复的 2.1.14（同族 core/provider 一起前移）。
     -->
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.14" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />
     <PackageReference Include="PinYinConverterCore" Version="1.0.2" />
     <PackageReference Include="QRCoder" Version="1.10.0" />
     <PackageReference Include="RapidOcrNet" Version="4.2.0" />
